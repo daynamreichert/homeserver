@@ -12,7 +12,11 @@ services:
       - 8.8.8.8
       - 1.1.1.1
     restart: unless-stopped
-    
+    networks:
+      - default
+      - proxy-net
+
 networks:
+  default:
   proxy-net:
     external: true
