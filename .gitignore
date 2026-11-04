@@ -13,6 +13,7 @@ nginx/letsencrypt/
 imich/postgres/
 plex/database/
 ollama/ollama_data
+ollama/.env
 ollama/package-lock.json
 ollama/package.json
 n8n/n8n_data/
