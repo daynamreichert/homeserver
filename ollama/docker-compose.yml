@@ -1,6 +1,6 @@
 services:
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.40.13
     container_name: ollama
     ports:
       - "11434:11434"
@@ -13,7 +13,6 @@ services:
       - 1.1.1.1
     restart: unless-stopped
     networks:
-      - default
       - proxy-net
 
 networks:
