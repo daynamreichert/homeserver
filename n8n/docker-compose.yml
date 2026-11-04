@@ -12,11 +12,10 @@ services:
       NUM_RUNNERS: '1'
     volumes:
       - ./sandbox-tls:/tls
-    networks:
-      - default
 
   sandbox-api:
     image: ghcr.io/n8n-io/n8n-sandbox-service-api:${N8N_SANDBOX_VERSION}
+    restart: unless-stopped
     depends_on:
       sandbox-certs:
         condition: service_completed_successfully
@@ -40,6 +39,7 @@ services:
 
   sandbox-runner-1:
     image: ghcr.io/n8n-io/n8n-sandbox-service-runner-dind:${N8N_SANDBOX_VERSION}
+    restart: unless-stopped
     privileged: true
     depends_on:
       sandbox-api:
@@ -60,17 +60,18 @@ services:
       SANDBOX_RUNNER_CONTROL_GRPC_TLS_KEY_FILE: /tls/runner/control-grpc-server.key
       SANDBOX_RUNNER_CONTROL_GRPC_TLS_CLIENT_CA_FILE: /tls/runner/ca.crt
     volumes:
-      - ./sandbox-tls:/tls:roll
+      - ./sandbox-tls:/tls:ro
 
   n8n-permission:
     image: alpine:latest
     user: "root"
     volumes:
-      - ./n8n_data:/data # Change './n8n_data' to match your host path
+      - ./n8n_data:/data
     command: chown -R 1000:1000 /data
 
   n8n:
     image: docker.io/n8nio/n8n:${N8N_VERSION}
+    restart: unless-stopped
     depends_on:
       sandbox-api:
         condition: service_healthy
@@ -81,9 +82,13 @@ services:
     env_file: .env
     volumes:
       - ./n8n_data:/home/node/.n8n
+    networks:
+      - default
+      - proxy-net
 
   runners:
     image: ghcr.io/n8n-io/runners:${N8N_VERSION}
+    restart: unless-stopped
     depends_on:
       - n8n
     environment:
@@ -93,11 +98,13 @@ services:
 
   searxng:
     image: ghcr.io/searxng/searxng:latest
+    restart: unless-stopped
     environment:
       SEARXNG_SECRET: ${SEARXNG_SECRET}
     volumes:
       - ./searxng-settings.yml:/etc/searxng/settings.yml:ro
 
 networks:
+  default:
   proxy-net:
     external: true
