@@ -1,0 +1,9 @@
+base-url: "http://192.168.1.254:8080" # Or your server's local IP, e.g., http://192.168.1.50:8080
+cache-file: "/var/cache/ntfy/cache.db"
+cache-duration: "24h"
+attachment-cache-dir: "/var/cache/ntfy/attachments"
+
+# Enable authentication
+auth-file: "/var/cache/ntfy/user.db"
+auth-default-access: "deny-all"
+enable-login: true
