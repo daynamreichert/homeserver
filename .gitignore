@@ -31,3 +31,4 @@ __pycache__/
 # Frontend dependencies
 nginx/web/node_modules/
 nginx/log-api/logs.json
+ntfy/cache
