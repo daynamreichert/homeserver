@@ -27,3 +27,7 @@ n8n/sandbox-tls
 .DS_Store
 __pycache__/
 *.py[cod]
+
+# Frontend dependencies
+nginx/web/node_modules/
+nginx/log-api/logs.json

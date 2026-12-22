@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
+    <title>Homelab Logs</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <div class="container">
+        <div class="top-bar">
+            <a href="index.html" class="back-link">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="19" y1="12" x2="5" y2="12"></line>
+                    <polyline points="12 19 5 12 12 5"></polyline>
+                </svg>
+                Back to Dashboard
+            </a>
+        </div>
+
+        <header>
+            <h1>Server Log</h1>
+            <p>Homelab activity &amp; maintenance notes</p>
+        </header>
+
+        <section class="form-card">
+            <h2>Add Log Entry</h2>
+            <form id="log-form">
+                <div class="form-row">
+                    <div>
+                        <label for="log-title">Title</label>
+                        <input id="log-title" name="title" type="text" maxlength="120" required placeholder="e.g. Updated Pi-hole blocklist">
+                    </div>
+                    <div>
+                        <label for="log-badge">Category</label>
+                        <select id="log-badge" name="badge">
+                            <option value="Note">Note</option>
+                            <option value="Maintenance">Maintenance</option>
+                            <option value="Update">Update</option>
+                            <option value="Incident">Incident</option>
+                            <option value="Setup">Setup</option>
+                            <option value="Test">Test</option>
+                            <option value="__custom__">+ Custom...</option>
+                        </select>
+                        <input id="log-badge-custom" class="custom-category-input" type="text" maxlength="30" placeholder="Custom category">
+                    </div>
+                </div>
+                <div class="form-field">
+                    <label for="log-author">Author (optional)</label>
+                    <input id="log-author" name="author" type="text" maxlength="50" placeholder="e.g. dayna">
+                </div>
+                <div class="form-field">
+                    <div class="field-header">
+                        <label for="log-message">Summary (Markdown supported)</label>
+                        <div class="tab-group" role="tablist">
+                            <button type="button" id="tab-write" class="tab-btn active">Write</button>
+                            <button type="button" id="tab-preview" class="tab-btn">Preview</button>
+                        </div>
+                    </div>
+                    <textarea id="log-message" name="message" maxlength="20000" rows="5" required placeholder="Supports **bold**, *italic*, `code`, lists, tables, links..."></textarea>
+                    <div id="md-preview" class="md-preview log-body"></div>
+                </div>
+                <div class="form-actions">
+                    <span id="form-status" class="status-text" aria-live="polite"></span>
+                    <button id="submit-btn" type="submit" class="submit-btn">Post Entry</button>
+                </div>
+            </form>
+        </section>
+
+        <div class="filter-panel">
+            <div id="category-filters" class="filter-bar" aria-label="Filter logs by category"></div>
+            <div class="date-filter-bar" aria-label="Filter logs by date">
+                <div class="date-field">
+                    <label for="filter-date-from">From</label>
+                    <input id="filter-date-from" type="date">
+                </div>
+                <div class="date-field">
+                    <label for="filter-date-to">To</label>
+                    <input id="filter-date-to" type="date">
+                </div>
+                <button type="button" id="clear-date-filters" class="filter-pill date-clear-btn">Clear dates</button>
+            </div>
+        </div>
+
+        <p id="results-summary" class="results-summary" aria-live="polite"></p>
+
+        <main id="log-list" class="log-list"></main>
+
+        <nav id="pagination" class="pagination" aria-label="Log pagination"></nav>
+
+        <footer>
+            <span>Homelab Gateway &bull; NPM</span>
+        </footer>
+    </div>
+    <script type="module" src="/src/pages/log.ts"></script>
+</body>
+</html>
