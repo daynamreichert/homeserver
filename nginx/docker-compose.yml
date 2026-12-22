@@ -24,7 +24,20 @@ services:
     volumes:
       - ./data:/data
       - ./letsencrypt:/etc/letsencrypt
-      - ./index.html:/data/nginx/default_www/index.html
+      - ./web/dist/index.html:/data/nginx/default_www/index.html
+      - ./web/dist/log.html:/data/nginx/default_www/log.html
+
+  log-api:
+    image: 'python:3.12-alpine'
+    restart: always
+    ports:
+      - '8085:8085'
+    environment:
+      TZ: "America/New_York"
+    volumes:
+      - ./log-api:/app
+      - ./web/dist/log.html:/app/log.html
+    command: ["python3", "/app/server.py"]
 
 networks:
   proxy-net:
