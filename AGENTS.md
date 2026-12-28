@@ -32,40 +32,6 @@ describeNamespace("namespace-name")
 ```
 Useful for scanning available MCP-style tools in the environment.
 
-# AGENTS.md
-
-## How to Use the Pi Tools
-
-These utilities live in the **pi** coding-agent harness. Three core functions manage web research, tool introspection, and namespace discovery.
-
-### `searchTools`
-Invoke `searchTools({ query, urls? })` to run Google/breadth/Web search results. Accepts any query and optionally a list of URLs to analyze in a single call (supports up to 20 extra URLs).
-
-Example:
-```json
-searchTools({
-  query: "something",
-  urls?: [ "URL1", "URL2" ]
-})
-```
-
-### `describeTool(name)`
-Inspect a specific tool's signature, parameters, and metadata:
-
-```bash
-describeTool("your-tool-name")
-```
-
-Pulls signatures and registration details for individual tools.
-
-### `describeNamespace(name)`
-List every tool registered under a given namespace:
-
-```bash
-describeNamespace("namespace-name")
-```
- Useful for scanning available MCP-style tools in the environment.
-
 ---
 
 **General notes**
@@ -73,6 +39,49 @@ describeNamespace("namespace-name")
 - Hooks reference is at:
   `/home/dayna-reichert/.pi/agent/install/releases/1.5.0/node_modules/@earendil-works/pi-coding-agent/docs/`.
 - Adjust queries on `searchTools` to target real‑time web results or internal docs.
+
+---
+
+## Session learnings: shell scripting & autonomous loops
+
+Broadly applicable pitfalls hit while building the `loops/issue_fixer.sh`
+autonomous loop. Keep these in mind for any bash script, prompt generator, or
+scheduled agent.
+
+### Heredocs and command substitution
+- In an **unquoted** heredoc (`<<EOF`) and in double quotes, backticks (`` ` ``)
+  and `$( ... )` trigger command substitution. Writing `git commit -m "..."`
+  inside a prompt/template heredoc will *execute it at build time*. If you need
+  no variable expansion, quote the delimiter (`<<'EOF'`); if you need expansion,
+  reword to avoid wrapping command text in backticks.
+
+### `set -e` and argument forwarding
+- `set -e` is suppressed for a command that is part of an `||` / conditional
+  list, so a failing function called as `cmd || other` will NOT halt the script.
+  Don't rely on it; check return codes explicitly when a partial failure is bad.
+- When a function wraps another command and callers pass extra args (e.g. a
+  jq `--arg`), forward them with `"$@"`, not just `"$1"` — otherwise options are
+  silently dropped (jq then errors with `--arg takes two parameters`).
+
+### Process / cleanup
+- `pkill -f '<pattern>'` matches its **own** command line if the pattern string
+  appears in it (e.g. `pkill -f 'foo.sh'` run from a shell whose command text
+  contains `foo.sh`), killing your own shell. Use the bracket trick —
+  `pkill -f '[f]oo.sh'` — or match on the binary path instead.
+- `timeout N` kills the running command but **not necessarily its children**;
+  orphaned grandchildren can keep running (and consuming tokens). After a timed
+  out/aborted run, verify with `ps` and kill the whole process tree, then confirm
+  nothing remains.
+
+### Testing autonomous, side-effecting code safely
+- A "test" of an agent that auto-approves tools can trigger **real** work (create
+  worktrees, run models, push branches, open PRs). Stub the expensive tools
+  (e.g. `OPENCODE_BIN=/bin/true`), pre-seed state so no work is started, and
+  **verify preconditions** (state file contents, remote branches, open proc) in
+  the same command before running — then confirm no side effects afterwards.
+- Do agent/branch work in a dedicated **git worktree** under a gitignored dir and
+  check `git worktree list` so you never disturb the checked-out branch or the
+  user's uncommitted changes.
 
 --- 
 
