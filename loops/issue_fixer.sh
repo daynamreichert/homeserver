@@ -298,12 +298,15 @@ start_issue() {
     # (Re)open the draft PR if we don't yet have one.
     if [[ -z "$(current_pr)" ]]; then
         local pr
+        # gh prints the new PR's URL on success; parse the number from it.
+        # (Some gh versions don't support `--json` on `pr create`, so parse
+        # the URL instead of relying on `--json number`.)
         pr="$(gh pr create --repo "$GITHUB_REPO" --draft \
             --base main --head "$branch" \
             --title "Fix #$issue: $title" \
             --body "Draft PR to fix issue #$issue. More context: $GITHUB_REPO/issues/$issue
 
-Closes #$issue once merged." --json number -q .number 2>/dev/null || true)"
+Closes #$issue once merged." 2>/dev/null | sed -n 's#.*/pull/\([0-9][0-9]*\).*#\1#p' | head -n 1)" || true
         if [[ -n "$pr" ]]; then
             set_state --arg pr "$pr" '.pr = ($pr | tonumber)'
             log "Opened draft PR #$pr for issue #$issue"
