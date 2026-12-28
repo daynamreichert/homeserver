@@ -83,6 +83,22 @@ scheduled agent.
   check `git worktree list` so you never disturb the checked-out branch or the
   user's uncommitted changes.
 
+### Deploying a branch without poisoning the working tree
+- A `git checkout` + `git reset --hard` of the *live* repo wipes uncommitted/in-progress
+  work. To make a branch "live" safely: (re)create an isolated **worktree** (e.g.
+  `.deploy/live`), detach it on `origin/<branch>` with `git worktree add --detach`,
+  and point the running services at that worktree instead of the dev tree.
+- Bind-mounted runtime/state dirs (`data`, certs, uploads) must be **symlinked** from
+  the main repo into the worktree — otherwise `git clean` or a fresh worktree resets
+  live state. Recreate state only if it should be per-branch.
+- When the restarting service *is* the process running your deploy (here: `log-api`
+  recreates itself), reply `202` immediately and run the deploy in a background thread;
+  write a small state file (`.deploy/branch`) so a verifier can confirm success after
+  the container blips.
+- Persist deploy/branch state and the worktree under `.gitignore`; never commit SSH
+  key material. Validate branch names with a strict allowlist regex before inserting
+  them into any shell command.
+
 --- 
 
 **Self-Deprecation Policy**

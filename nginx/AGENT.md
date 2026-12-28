@@ -1,8 +1,8 @@
 # AGENT.md — Homelab Nginx / Log Stack
 
-This directory contains the Nginx Proxy Manager (NPM) data/compose stack, the homelab dashboard and log web pages, and the small Python log API backed by Elasticsearch.
+This directory contains the Nginx Proxy Manager (NPM) data/compose stack, the homelab dashboard and log web pages, a deploy page (git-branch → isolated worktree → stack recreate), and the small Python log API backed by Elasticsearch.
 
-Last updated: 2026-12-27
+Last updated: 2026-12-28
 
 ## Directory Layout
 
@@ -35,8 +35,8 @@ nginx/
     │   ├── index.html
     │   ├── log.html
     │   └── deploy.html
-    ├── package.json         # npm/vite/TypeScript build scripts
-    ├── vite.config.ts       # Builds index.html or log.html as single-file output
+    ├── package.json         # npm/vite/TypeScript build scripts (index, log, deploy)
+    ├── vite.config.ts       # Builds one page per --mode (index | log | deploy) as single-file output
     └── node_modules/
 ```
 
@@ -101,13 +101,15 @@ cd web
 npm run build
 ```
 
-**Tooling note:** `node`/`npm` may not be on `PATH`, but a Node distribution exists in `/tmp/opencode/node/bin`. Use:
+**Tooling note:** `npm` is usually on `PATH` on the host, but agents in a sandbox may not have it. The directory `/tmp/opencode/node/bin` is a possible Node distribution but is **not** always present. Prefer a PATH-prefixed build when available:
 
 ```bash
+npm run build
+# or if npm isn't on PATH:
 PATH=/tmp/opencode/node/bin:$PATH npm run build
 ```
 
-The build writes `web/dist/index.html` and `web/dist/log.html`; commit/keep the built output in sync after frontend changes.
+The build writes `web/dist/index.html`, `web/dist/log.html` and `web/dist/deploy.html`; commit/keep the built output in sync after frontend changes.
 
 ## Log API (`log-api/server.py`)
 
@@ -204,7 +206,8 @@ The deploy flow runs git + `docker compose` on the **host** from inside the `log
 
 ## Gotchas / Notes
 
-- The working tree contains uncommitted Elasticsearch migration and search changes (`docker-compose.yml`, `log-api/server.py`, `web/*`), plus untracked `../elasticsearch/`. Do not discard these changes casually.
+- The deploy page feature (server.py deploy endpoints + SSH, deploy.sh, web/deploy.*, docker-compose wiring, this file) was **committed and pushed to `origin/main`** (commit `7e142ac`). The Dev Container reads from whatever branch is live in `.deploy/live`, not from the working tree — see "Deploy Page — Host Setup".
+- Still uncommitted (pre-existing, unrelated work that shipped with `server.py`): log-page source/built edits (`web/src/pages/log.ts`, `web/src/styles/log.css`, `web/log.html`, `web/dist/log.html`) plus untracked `docs/local_llm_capacity.md`, `../elasticsearch/`, and `loops/`. `server.py`'s earlier Elasticsearch migration/search work was carried into commit `7e142ac` alongside the deploy additions. Do not discard these casually.
 - Restart `log-api` after editing Python; rebuild `web/dist` after editing frontend source. Only `web/dist` files are mounted into containers, not `web/src`.
 - `web/dist/index.html`, `web/dist/log.html` and `web/dist/deploy.html` are built artifacts and are tracked/used by deployment; keep them updated. Deploy the frontend by rebuilding `web/dist` and committing it.
 - NPM `data/` and `letsencrypt/` contain root-owned runtime data/certs. Avoid editing those directly unless intentionally changing proxy manager state.
