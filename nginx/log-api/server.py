@@ -455,12 +455,9 @@ class LogRequestHandler(BaseHTTPRequestHandler):
                 if not _address_in_networks(addr, trusted_networks):
                     client_addr = addr
                     break
-            if client_addr is None:
-                return [], False
-            addresses.append(client_addr)
+            if client_addr is not None:
+                addresses.append(client_addr)
 
-        if not addresses:
-            return [], False
         return addresses, True
 
     def _check_local_access(self) -> bool:
