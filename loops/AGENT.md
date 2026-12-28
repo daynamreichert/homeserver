@@ -110,14 +110,18 @@ only if the user asked for it to be installed; otherwise document the line in
   pushes it, and opens a DRAFT PR.
 - On later runs, polls the draft PR's top-level and inline-review comments. New
   comments => another headless OpenCode session addresses them and pushes;
-  `known_comments` in the state file prevents re-processing old ones.
+  `known_comments` in the state file prevents re-processing old ones. Every
+  comment the loop posts carries the `<!-- issue fixer comment -->` marker, and
+  any comment containing it is recognized as its own and ignored (the marker,
+  not the state file, is how it avoids responding to itself).
 - When `gh` shows the issue closed, it closes any still-open draft PR, deletes
   the branch/worktree, records the issue as done, and picks up the next issue.
 - Does all git work in the gitignored worktree `loops/.state/issue_fixer_wt` so
   it never disturbs the checked-out branch or the user's uncommitted changes.
 - State machine lives in `issue_fixer.state.json`: `current_issue`, `branch`,
   `pr`, `known_comments`, `done`.
-- Optional env: `GITHUB_REPO`, `BRANCH_PREFIX` (fix/issue-), `OPENCODE_BIN`,
+- Optional env: `GITHUB_REPO`, `BRANCH_PREFIX` (fix/issue-),
+  `OPENCODE_BIN`,
   `OPENCODE_MODEL`, `OPENCODE_TIMEOUT` (1800), `NTFY_URL`/`NOTIFY_TOPIC`
   (notifications on failures and stalls).
 - Uses the same `flock` lock + `.env` sourcing conventions as the other loops;

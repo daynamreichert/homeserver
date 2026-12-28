@@ -82,7 +82,10 @@ Each run:
 - With an issue in progress and still open: fetches the draft PR's comments
   (top-level discussion + inline review). Any *new* comments trigger another
   headless OpenCode session to address them and push; old comment IDs are
-  remembered in `issue_fixer.state.json` so they aren't re-processed.
+  remembered in `issue_fixer.state.json` so they aren't re-processed. Every
+  comment the loop posts carries the `<!-- issue fixer comment -->` marker, and
+  any comment containing it is recognized as its own and ignored, so the loop
+  never reacts to its own comments.
 - When there are no *open* review threads left (all review comments are
   resolved or outdated by a push), marks the draft PR **ready for review** via
   `gh pr ready`. A thread is considered open only if it is neither resolved nor
@@ -95,7 +98,8 @@ Each run:
 
 All git work happens in the dedicated worktree so the loop never touches your
 checked-out branch or uncommitted changes. Requires `gh` authenticated and
-`jq`. Optional env: `GITHUB_REPO`, `BRANCH_PREFIX`, `OPENCODE_MODEL`,
+`jq`. Optional env: `GITHUB_REPO`, `BRANCH_PREFIX`,
+`OPENCODE_MODEL`,
 `OPENCODE_TIMEOUT`, `NTFY_URL`/`NOTIFY_TOPIC`.
 
 ## PR reviewer loop

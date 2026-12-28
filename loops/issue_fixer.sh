@@ -19,10 +19,12 @@
 #   - current issue still OPEN -> if the PR has drifted from the base branch and
 #     now has merge conflicts, resolve them (merge main cleanly, or hand the
 #     conflicted tree to OpenCode) before anything else. Then fetch the draft PR's
-#     comments (top-level + inline review). If there are any new ones, run OpenCode
-#     to address them and push. If nothing new, do nothing. Once no open review
-#     threads remain (all comments resolved/outdated), mark the draft PR ready for
-#     review.
+#     comments (top-level + inline review). Comments that carry the
+#     `<!-- issue fixer comment -->` marker are the loop's own (summaries it
+#     posts after addressing feedback) and are ignored. Any other new comments
+#     run OpenCode to address them and push. If nothing new, do nothing. Once no
+#     open review threads remain (all comments resolved/outdated), mark the
+#     draft PR ready for review.
 #
 # All git work happens in a dedicated worktree under .state/ so this loop never
 # disturbs the user's working tree or checked-out branch.
@@ -58,6 +60,11 @@ if [[ -z "$GITHUB_REPO" ]]; then
     GITHUB_REPO="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)"
 fi
 GITHUB_REPO="${GITHUB_REPO:-daynamreichert/homeserver}"
+# Every comment this loop posts carries this exact marker (summaries after
+# addressing feedback, conflict-resolution notes, close notes). A comment
+# containing the marker is recognized as the loop's own and is never treated as
+# new review feedback, so no per-comment bookkeeping is needed for them.
+ISSUE_FIXER_TAG='<!-- issue fixer comment -->'
 BRANCH_PREFIX="${BRANCH_PREFIX:-fix/issue-}"
 OPENCODE_BIN="${OPENCODE_BIN:-$(command -v opencode || true)}"
 OPENCODE_BIN="${OPENCODE_BIN:-$HOME/.opencode/bin/opencode}"
@@ -314,6 +321,20 @@ pr_comment_details() {
 
 known_comments_json() { jq -c '.known_comments // []' "$STATE_FILE"; }
 
+# Record a set of comment ids as already handled so they are never re-addressed.
+# Only reviewer (untagged) comment ids land here; the loop's own comments are
+# identified by their marker tag instead. Caps the list like the inline logic
+# elsewhere in check_comments.
+record_known_ids() { # record_known_ids <id...>
+    local -a ids=("$@")
+    (( ${#ids[@]} > 0 )) || return 0
+    local current known
+    current="$(printf '%s\n' "${ids[@]}" | jq -R 'select(. != "") | tonumber' | jq -s . 2>/dev/null || echo '[]')"
+    known="$(known_comments_json)"
+    set_state --argjson current "$current" --argjson known "$known" \
+        '.known_comments = (($known + $current) | unique | sort | .[-200:])'
+}
+
 run_opencode() { # run_opencode <title> <prompt>
     local title="$1" prompt="$2"
     [[ -x "$OPENCODE_BIN" ]] || {
@@ -388,8 +409,12 @@ When finished, run these steps in order:
 3. git commit -m "Address review comments on #$pr (issue #$issue)"
 4. git push origin $branch
 5. Post a short summary of what changed to the PR so the reviewer sees it was
-   addressed:
-   gh pr comment "$pr" --repo "$GITHUB_REPO" --body "<concise summary of changes>"
+   addressed. The comment body MUST end with this exact marker line (it lets
+   the loop recognize bot-generated comments and never re-process them):
+   <!-- issue fixer comment -->
+   gh pr comment "$pr" --repo "$GITHUB_REPO" --body "<concise summary of changes>
+
+<!-- issue fixer comment -->"
 
 Do not create a new PR. Do not ask for confirmation.
 EOF
@@ -419,8 +444,12 @@ When finished, run these steps in order to complete the merge and push:
 3. git commit -m "Merge main into $branch (resolve conflicts for PR #$pr)"
 4. git push origin $branch
 5. Post a short summary of the conflict resolution to the PR so the reviewer sees what
-   changed and how conflicts were resolved:
-   gh pr comment "$pr" --repo "$GITHUB_REPO" --body "<concise summary>"
+   changed and how conflicts were resolved. The comment body MUST end with this exact
+   marker line (it lets the loop recognize bot-generated comments and never re-process them):
+   <!-- issue fixer comment -->
+   gh pr comment "$pr" --repo "$GITHUB_REPO" --body "<concise summary>
+
+<!-- issue fixer comment -->"
 
 Do not create a new PR. Do not ask for confirmation.
 EOF
@@ -511,9 +540,17 @@ check_comments() {
         details["$cid"]="$cauthor"$'\t'"$cbody"
     done < <(pr_comment_details "$pr")
 
-    local new_ids=() id
+    # Classify comments: anything carrying the loop's marker tag is the loop's
+    # own comment (summary notes, conflict resolutions, close notes) and is
+    # skipped without any bookkeeping — the tag is the tracking. Untagged
+    # comments are reviewer feedback; address them once and record their ids so
+    # they aren't re-read on later runs.
+    local new_ids=() id d body
     while IFS= read -r id; do
         [[ -z "$id" ]] && continue
+        d="${details[$id]:-}"
+        body="${d#*$'\t'}"
+        [[ "$body" == *"$ISSUE_FIXER_TAG"* ]] && continue
         already_known "$id" && continue
         new_ids+=("$id")
     done < <(pr_comment_ids "$pr")
@@ -538,12 +575,9 @@ check_comments() {
 
     if run_opencode "address PR #$pr comments (issue #$issue)" \
         "$(build_comments_prompt "$issue" "$branch" "$pr" "$payload_text")"; then
-        # Record all current ids as known so we don't re-address them.
-        local known_json current_json
-        current_json="$(pr_comment_ids "$pr" | jq -R 'select(. != "") | tonumber' | jq -s . 2>/dev/null || echo '[]')"
-        known_json="$(known_comments_json)"
-        set_state --argjson current "$current_json" --argjson known "$known_json" \
-            '.known_comments = (($known + $current) | unique | sort | .[-200:])'
+        # Record the addressed reviewer comments as handled. The loop's own
+        # (tagged) summary comment is not recorded; the tag identifies it.
+        record_known_ids "${new_ids[@]}"
         log "Addressed ${#new_ids[@]} comment(s) on PR #$pr"
         mark_ready_if_clean "$pr" "$issue"
     else
@@ -563,7 +597,8 @@ finalize_issue() {
         st="$(pr_state "$pr")"
         if [[ "$st" == "OPEN" ]]; then
             gh pr close "$pr" --repo "$GITHUB_REPO" \
-                --comment "Issue #$issue is closed; closing the draft PR." >/dev/null 2>&1 || true
+                --comment "Issue #$issue is closed; closing the draft PR.
+$ISSUE_FIXER_TAG" >/dev/null 2>&1 || true
             log "Closed PR #$pr"
         else
             log "PR #$pr already $st; nothing to close"
