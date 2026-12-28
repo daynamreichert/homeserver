@@ -1,0 +1,433 @@
+#!/usr/bin/env bash
+
+# Autonomous GitHub issue fixer loop.
+#
+# Takes the oldest open issue in the repo, opens a draft PR to fix it, then
+# polls the PR every run looking for new comments; when there are new comments
+# it runs a headless OpenCode session to address them and push the updates.
+# It does NOT move on to the next issue until the current issue is closed.
+#
+# Intended to run every 5 minutes from cron.
+#
+# Flow per run (state machine in .state/issue_fixer.state.json):
+#   - no current issue  -> pick oldest open issue, create a branch + worktree,
+#     run OpenCode to implement the fix, push, open a DRAFT PR.
+#   - current issue is CLOSED -> note it, close the (still-open) draft PR,
+#     clean up the branch/worktree, record it as done, then start the next
+#     open issue. Does not skip ahead while the current one is open.
+#   - current issue still OPEN -> fetch the draft PR's comments (top-level
+#     + inline review). If there are any new ones, run OpenCode to address them
+#     and push. If nothing new, do nothing.
+#
+# All git work happens in a dedicated worktree under .state/ so this loop never
+# disturbs the user's working tree or checked-out branch.
+#
+# Optional configuration (environment or loops/.env):
+#   GITHUB_REPO       "owner/repo" to operate on (default: auto-detected via
+#                     `gh repo view`, falling back to daynamreichert/homeserver)
+#   BRANCH_PREFIX     Branch prefix for fix branches (default: fix/issue-)
+#   OPENCODE_BIN      Path to the opencode binary (default: from PATH)
+#   OPENCODE_MODEL    Model ref for headless sessions
+#                     (default: openrouter/~deepseek/deepseek-flash-latest)
+#   OPENCODE_TIMEOUT  Maximum seconds per headless session (default: 1800)
+#   NTFY_URL          ntfy base URL for failure notifications (default: empty)
+#   NOTIFY_TOPIC      ntfy topic for notifications (default: homeserver-notifications)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# Load optional local config (gitignored)
+if [[ -f "$SCRIPT_DIR/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source "$SCRIPT_DIR/.env"
+    set +a
+fi
+
+GITHUB_REPO="${GITHUB_REPO:-}"
+if [[ -z "$GITHUB_REPO" ]]; then
+    GITHUB_REPO="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)"
+fi
+GITHUB_REPO="${GITHUB_REPO:-daynamreichert/homeserver}"
+BRANCH_PREFIX="${BRANCH_PREFIX:-fix/issue-}"
+OPENCODE_BIN="${OPENCODE_BIN:-$(command -v opencode || true)}"
+OPENCODE_BIN="${OPENCODE_BIN:-$HOME/.opencode/bin/opencode}"
+OPENCODE_MODEL="${OPENCODE_MODEL:-openrouter/~deepseek/deepseek-flash-latest}"
+OPENCODE_TIMEOUT="${OPENCODE_TIMEOUT:-1800}"
+NTFY_URL="${NTFY_URL:-}"
+NTFY_URL="${NTFY_URL%/}"
+NOTIFY_TOPIC="${NOTIFY_TOPIC:-homeserver-notifications}"
+
+STATE_DIR="$ROOT_DIR/loops/.state"
+STATE_FILE="$STATE_DIR/issue_fixer.state.json"
+LOCK_FILE="$STATE_DIR/issue_fixer.lock"
+WORKTREE="$STATE_DIR/issue_fixer_wt"
+
+mkdir -p "$STATE_DIR"
+
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    exit 0
+fi
+
+log() {
+    echo "[$(date -Is)] [issue_fixer] $*"
+}
+
+notify() {
+    [[ -n "$NTFY_URL" ]] || return 0
+    curl -fsS -m 30 -d "[issue_fixer] $1" \
+        "$NTFY_URL/$NOTIFY_TOPIC" >/dev/null 2>&1 || true
+}
+
+# ---------------------------------------------------------------- state ----
+init_state() {
+    if [[ ! -s "$STATE_FILE" ]]; then
+        local tmp
+        tmp="$(mktemp "$STATE_DIR/issue_fixer.state.json.XXXXXX")"
+        jq -n '{current_issue: null, branch: null, pr: null, known_comments: [], done: []}' > "$tmp"
+        mv "$tmp" "$STATE_FILE"
+    fi
+}
+
+# Write a new state by applying a jq program (and any --arg / --argjson)
+# to the current STATE_FILE. All arguments are forwarded so callers can pass
+# variables: set_state --arg i 1 --arg b foo '.current_issue = ...'
+set_state() {
+    local tmp
+    tmp="$(mktemp "$STATE_DIR/issue_fixer.state.json.XXXXXX")"
+    jq "$@" "$STATE_FILE" > "$tmp"
+    mv "$tmp" "$STATE_FILE"
+}
+
+# Simple value getters against STATE_FILE.
+current_issue() { jq -r '.current_issue // empty' "$STATE_FILE"; }
+current_branch() { jq -r '.branch // empty' "$STATE_FILE"; }
+current_pr() { jq -r '.pr // empty' "$STATE_FILE"; }
+
+is_done() {
+    local n="$1" f=0
+    while IFS= read -r d; do
+        [[ -n "$d" && "$d" == "$n" ]] && { f=1; break; }
+    done < <(jq -r '.done[]?' "$STATE_FILE")
+    [[ "$f" -eq 1 ]]
+}
+
+record_done() {
+    set_state --arg n "$1" '.done = ((.done // []) + [$n | tonumber] | unique)'
+}
+
+# ------------------------------------------------------------- worktree ----'
+branch_for() { echo "${BRANCH_PREFIX}$1"; }
+
+ensure_worktree() {
+    local branch="$1"
+    # Refresh remote view so we know whether the branch exists upstream.
+    (cd "$ROOT_DIR" && git fetch -q origin)
+
+    if git -C "$ROOT_DIR" worktree list --porcelain | grep -q "path $WORKTREE"; then
+        (cd "$WORKTREE" && git checkout -q "$branch" 2>/dev/null || true)
+        return 0
+    fi
+
+    if git -C "$ROOT_DIR" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+        git -C "$ROOT_DIR" worktree add "$WORKTREE" -b "$branch" "origin/$branch" >/dev/null 2>&1 \
+            || git -C "$ROOT_DIR" worktree add "$WORKTREE" "origin/$branch" >/dev/null 2>&1
+    else
+        git -C "$ROOT_DIR" worktree add -b "$branch" "$WORKTREE" origin/main >/dev/null
+    fi
+}
+
+remove_worktree() {
+    local branch="$1"
+    if git -C "$ROOT_DIR" worktree list --porcelain | grep -q "path $WORKTREE"; then
+        git -C "$ROOT_DIR" worktree remove --force "$WORKTREE" >/dev/null 2>&1 || true
+    fi
+    git -C "$ROOT_DIR" branch -D "$branch" >/dev/null 2>&1 || true
+}
+
+# ---------------------------------------------------------------- gh/pp ----'
+pick_next_issue() {
+    local nums
+    nums="$(gh api "repos/$GITHUB_REPO/issues?state=open&per_page=100" \
+        --jq 'map(select(has("pull_request") | not)) | sort_by(.number) | .[].number' 2>/dev/null || true)"
+    local n
+    while IFS= read -r n; do
+        [[ -z "$n" ]] && continue
+        if ! is_done "$n"; then
+            echo "$n"
+            return 0
+        fi
+    done <<< "$nums"
+    return 1
+}
+
+issue_title() { gh issue view "$1" --repo "$GITHUB_REPO" --json title -q .title 2>/dev/null || echo "issue $1"; }
+issue_body()  { gh issue view "$1" --repo "$GITHUB_REPO" --json body  -q .body  2>/dev/null || true; }
+issue_state() { gh issue view "$1" --repo "$GITHUB_REPO" --json state -q .state 2>/dev/null || echo ""; }
+pr_state()    { gh pr view "$1" --repo "$GITHUB_REPO" --json state,isDraft -q '.state' 2>/dev/null || true; }
+
+remote_branch_exists() { git -C "$ROOT_DIR" show-ref --verify --quiet "refs/remotes/origin/$1"; }
+
+# Fetch all current comment ids on the PR (top-level discussion + inline review
+# comments); also produce a readable payload of "new" comments to work on.
+pr_comment_ids() {
+    {
+        gh api "repos/$GITHUB_REPO/issues/$1/comments" --paginate \
+            --jq '.[].id' 2>/dev/null || true
+        gh api "repos/$GITHUB_REPO/pulls/$1/comments" --paginate \
+            --jq '.[].id' 2>/dev/null || true
+    } | grep -E '^[0-9]+$' || true
+}
+
+already_known() {
+    local id="$1" f=0
+    while IFS= read -r k; do
+        [[ -n "$k" && "$k" == "$id" ]] && { f=1; break; }
+    done < <(jq -r '.known_comments[]?' "$STATE_FILE")
+    [[ "$f" -eq 1 ]]
+}
+
+known_comments_json() { jq -c '.known_comments // []' "$STATE_FILE"; }
+
+run_opencode() { # run_opencode <title> <prompt>
+    local title="$1" prompt="$2"
+    [[ -x "$OPENCODE_BIN" ]] || {
+        log "OpenCode binary not found: $OPENCODE_BIN"
+        notify "OpenCode binary not found: $OPENCODE_BIN"
+        return 1
+    }
+    if ! (cd "$WORKTREE" && timeout "$OPENCODE_TIMEOUT" \
+        "$OPENCODE_BIN" run --auto --model "$OPENCODE_MODEL" \
+        --title "$title" "$prompt"); then
+        log "OpenCode run failed/timeout for: $title"
+        notify "OpenCode run failed/timeout for: $title"
+        return 1
+    fi
+}
+
+# ----------------------------------------------------- prompts ----------------'
+build_fix_prompt() {
+    local issue="$1" branch="$2" title="$3" body="$4"
+    cat <<EOF
+You are an autonomous OpenCode session that implements a GitHub issue fix.
+
+Repository worktree: $WORKTREE  (current branch is already $branch)
+GitHub issue #$issue in $GITHUB_REPO.
+
+Title: $title
+
+Body:
+$body
+
+Implement a thorough fix for this issue in the worktree only. Verify your
+changes build/pass where applicable and keep the change scoped to the issue.
+
+When finished, run these steps in order:
+1. git status --short   (confirm only intended files changed)
+2. git add -A
+3. git commit -m "Fix #$issue: $title"
+4. git push -u origin $branch
+
+A draft pull request for branch $branch will be opened automatically. Do not
+create the PR yourself. Do not ask for confirmation.
+EOF
+}
+
+build_comments_prompt() {
+    local issue="$1" branch="$2" pr="$3" payload="$4"
+    cat <<EOF
+You are an autonomous OpenCode session that addresses reviewer feedback on a
+draft pull request.
+
+Repository worktree: $WORKTREE  (current branch is $branch)
+GitHub draft PR #$pr fixing issue #$issue in $GITHUB_REPO.
+
+The following NEW comments were left on the PR (id, author, and text):
+
+$payload
+
+Address each comment: make the required code changes in the worktree. Keep the
+change scoped and coherent across all comments.
+
+When finished, run these steps in order:
+1. git status --short   (confirm only intended files changed)
+2. git add -A
+3. git commit -m "Address review comments on #$pr (issue #$issue)"
+4. git push origin $branch
+5. Post a short summary of what changed to the PR so the reviewer sees it was
+   addressed:
+   gh pr comment "$pr" --repo "$GITHUB_REPO" --body "<concise summary of changes>"
+
+Do not create a new PR. Do not ask for confirmation.
+EOF
+}
+
+# ------------------------------------------------------- actions -------'
+start_issue() {
+    local issue="$1" branch title body
+    branch="$(branch_for "$issue")"
+    title="$(issue_title "$issue")"
+    body="$(issue_body "$issue")"
+
+    log "Starting issue #$issue ($title) on branch $branch"
+    set_state --arg i "$issue" --arg b "$branch" \
+        '.current_issue = ($i | tonumber) | .branch = $b | .pr = null'
+    ensure_worktree "$branch"
+
+    if ! remote_branch_exists "$branch"; then
+        run_opencode "fix issue #$issue" "$(build_fix_prompt "$issue" "$branch" "$title" "$body")" || return 1
+    fi
+
+    # (Re)open the draft PR if we don't yet have one.
+    if [[ -z "$(current_pr)" ]]; then
+        local pr
+        pr="$(gh pr create --repo "$GITHUB_REPO" --draft \
+            --base main --head "$branch" \
+            --title "Fix #$issue: $title" \
+            --body "Draft PR to fix issue #$issue. More context: $GITHUB_REPO/issues/$issue
+
+Closes #$issue once merged." --json number -q .number 2>/dev/null || true)"
+        if [[ -n "$pr" ]]; then
+            set_state --arg pr "$pr" '.pr = ($pr | tonumber)'
+            log "Opened draft PR #$pr for issue #$issue"
+        else
+            log "Failed to open draft PR for issue #$issue"
+            return 1
+        fi
+    fi
+}
+
+check_comments() {
+    local issue pr branch pr_state
+    issue="$(current_issue)"
+    pr="$(current_pr)"
+    branch="$(current_branch)"
+    [[ -n "$pr" ]] || return 0
+
+    pr_state="$(pr_state "$pr")"
+    if [[ "$pr_state" == "CLOSED" || "$pr_state" == "MERGED" ]]; then
+        # The issue is still open but the PR is no longer open; cannot work on it.
+        log "PR #$pr is $pr_state but issue #$issue is still open; going idle"
+        notify "PR #$pr is $pr_state but issue #$issue is still open"
+        return 0
+    fi
+
+    ensure_worktree "$branch"
+
+    local new_ids=() payload=() id author body entry
+    while IFS= read -r id; do
+        [[ -z "$id" ]] && continue
+        already_known "$id" && continue
+        new_ids+=("$id")
+        # Pull details for the comment payload.
+        entry="$(gh api "repos/$GITHUB_REPO/issues/$pr/comments/$id" --jq \
+            '{id: .id, author: .user.login, body: .body}' 2>/dev/null \
+            || gh api "repos/$GITHUB_REPO/pulls/$pr/comments/$id" --jq \
+            '{id: .id, author: .user.login, body: .body, path: .path}' 2>/dev/null || true)"
+        [[ -n "$entry" ]] && payload+=("$entry")
+    done < <(pr_comment_ids "$pr")
+
+    if (( ${#new_ids[@]} == 0 )); then
+        log "No new comments on PR #$pr (issue #$issue)"
+        return 0
+    fi
+
+    log "Found ${#new_ids[@]} new comment(s) on PR #$pr (issue #$issue); addressing"
+
+    local payload_text=""
+    if (( ${#payload[@]} > 0 )); then
+        payload_text="$(printf '%s\n' "${payload[@]}")"
+    else
+        payload_text="(new comment ids: ${new_ids[*]})"
+    fi
+
+    if run_opencode "address PR #$pr comments (issue #$issue)" \
+        "$(build_comments_prompt "$issue" "$branch" "$pr" "$payload_text")"; then
+        # Record all current ids as known so we don't re-address them.
+        local known_json current_json
+        current_json="$(pr_comment_ids "$pr" | jq -R 'select(. != "") | tonumber' | jq -s . 2>/dev/null || echo '[]')"
+        known_json="$(known_comments_json)"
+        set_state --argjson current "$current_json" --argjson known "$known_json" \
+            '.known_comments = (($known + $current) | unique | sort | .[-200:])'
+        log "Addressed ${#new_ids[@]} comment(s) on PR #$pr"
+    else
+        log "Failed to address comments; will retry next run without marking them known"
+    fi
+}
+
+finalize_issue() {
+    local issue pr branch
+    issue="$(current_issue)"
+    pr="$(current_pr)"
+    branch="$(current_branch)"
+
+    log "Issue #$issue is closed; finalizing PR #${pr:-none}"
+    if [[ -n "$pr" ]]; then
+        local st
+        st="$(pr_state "$pr")"
+        if [[ "$st" == "OPEN" ]]; then
+            gh pr close "$pr" --repo "$GITHUB_REPO" \
+                --comment "Issue #$issue is closed; closing the draft PR." >/dev/null 2>&1 || true
+            log "Closed PR #$pr"
+        else
+            log "PR #$pr already $st; nothing to close"
+        fi
+    fi
+    if [[ -n "$branch" ]]; then
+        (cd "$ROOT_DIR" && git push -q origin --delete "$branch" >/dev/null 2>&1) || true
+        remove_worktree "$branch"
+    fi
+    record_done "$issue"
+    set_state '.current_issue = null | .branch = null | .pr = null | .known_comments = []'
+    log "Marked issue #$issue done"
+}
+
+# --------------------------------------------------------------- main -------'
+init_state
+log "Running (repo=$GITHUB_REPO)"
+
+issue="$(current_issue)"
+
+# No issue in progress -> start the next open one.
+if [[ -z "$issue" ]]; then
+    if next="$(pick_next_issue)"; then
+        start_issue "$next" || log "Failed to start issue #$next"
+    else
+        log "No open issues remaining; nothing to do"
+    fi
+    exit 0
+fi
+
+# Something is in progress. If the issue is already closed, finalize and move
+# on regardless of whether a PR exists yet.
+state="$(issue_state "$issue")"
+if [[ "$state" == "closed" || "$state" == "CLOSED" ]]; then
+    finalize_issue
+    if next="$(pick_next_issue)"; then
+        start_issue "$next" || log "Failed to start issue #$next"
+    else
+        log "No open issues remaining; nothing to do"
+    fi
+    exit 0
+fi
+
+# Issue is still open.
+case "$state" in
+    ""|open|OPEN)
+        if [[ -z "$(current_pr)" ]]; then
+            # A previous run set the current issue but did not finish opening
+            # the draft PR (e.g. the fix session failed/timed out); resume it.
+            start_issue "$issue" || log "Failed to resume issue #$issue"
+        else
+            check_comments
+        fi
+        exit 0
+        ;;
+    *)
+        log "Unexpected state '$state' for issue #$issue"
+        exit 0
+        ;;
+esac
