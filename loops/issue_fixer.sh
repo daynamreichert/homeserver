@@ -15,10 +15,13 @@
 #   - current issue is CLOSED -> note it, close the (still-open) draft PR,
 #     clean up the branch/worktree, record it as done, then start the next
 #     open issue. Does not skip ahead while the current one is open.
-#   - current issue still OPEN -> fetch the draft PR's comments (top-level
-#     + inline review). If there are any new ones, run OpenCode to address them
-#     and push. If nothing new, do nothing. Once no open review threads remain
-#     (all comments resolved/outdated), mark the draft PR ready for review.
+#   - current issue still OPEN -> if the PR has drifted from the base branch and
+#     now has merge conflicts, resolve them (merge main cleanly, or hand the
+#     conflicted tree to OpenCode) before anything else. Then fetch the draft PR's
+#     comments (top-level + inline review). If there are any new ones, run OpenCode
+#     to address them and push. If nothing new, do nothing. Once no open review
+#     threads remain (all comments resolved/outdated), mark the draft PR ready for
+#     review.
 #
 # All git work happens in a dedicated worktree under .state/ so this loop never
 # disturbs the user's working tree or checked-out branch.
@@ -236,6 +239,40 @@ mark_ready_if_clean() {
 
 remote_branch_exists() { git -C "$ROOT_DIR" show-ref --verify --quiet "refs/remotes/origin/$1"; }
 
+# Returns 0 (true) if the PR has merge conflicts with its base branch. Uses
+# GitHub's authoritative mergeStateStatus, which is "DIRTY" exactly when the PR
+# cannot be merged due to conflicts.
+pr_has_merge_conflicts() {
+    local pr="$1" s
+    s="$(gh pr view "$pr" --repo "$GITHUB_REPO" --json mergeStateStatus -q .mergeStateStatus 2>/dev/null || true)"
+    [[ "$s" == "DIRTY" ]]
+}
+
+# Resolve merge conflicts between the PR's branch and the base branch (main).
+# First try a plain `git merge origin/main`; if it completes cleanly, push the
+# no-op/up-to-date branch. If it stops on conflicts, the conflict markers are
+# left in the worktree and handed to OpenCode to resolve and push.
+resolve_merge_conflicts() {
+    local pr="$1" issue="$2" branch="$3"
+    log "PR #$pr (issue #$issue) has merge conflicts; resolving"
+    ensure_worktree "$branch"
+    (cd "$WORKTREE" && git fetch -q origin)
+
+    if (cd "$WORKTREE" && git merge --no-edit origin/main >/dev/null 2>&1); then
+        if (cd "$WORKTREE" && git push origin "$branch"); then
+            log "Resolved PR #$pr by merging main into $branch"
+            notify "Resolved merge conflicts on PR #$pr (issue #$issue) by merging main"
+        else
+            log "Merged main into $branch but push failed for PR #$pr"
+        fi
+        return 0
+    fi
+
+    log "Merge of main into $branch conflicts for PR #$pr; handing to OpenCode"
+    run_opencode "resolve PR #$pr merge conflicts (issue #$issue)" \
+        "$(build_conflict_prompt "$issue" "$branch" "$pr")"
+}
+
 # Fetch all current comment ids on the PR (top-level discussion + inline review
 # comments); also produce a readable payload of "new" comments to work on.
 pr_comment_ids() {
@@ -344,6 +381,37 @@ Do not create a new PR. Do not ask for confirmation.
 EOF
 }
 
+build_conflict_prompt() {
+    local issue="$1" branch="$2" pr="$3"
+    cat <<EOF
+You are an autonomous OpenCode session that resolves a merge conflict on a pull request.
+
+Repository worktree: $WORKTREE  (current branch is $branch)
+GitHub PR #$pr fixing issue #$issue in $GITHUB_REPO.
+
+A merge of the base branch (origin/main) into $branch has stopped on conflicts. The
+worktree currently contains conflict markers (<<<<<<< / ======= / >>>>>>>). The fix
+branch implements a solution for issue #$issue; the base branch has since moved on.
+Reconcile the two so the fix is preserved and correct.
+
+Resolve every conflict in the worktree, keeping the intended fix for issue #$issue
+intact while incorporating the relevant changes from origin/main. Do not drop either
+side thoughtlessly. Ensure the result still builds/passes where applicable, and keep
+the change scoped.
+
+When finished, run these steps in order to complete the merge and push:
+1. git status --short   (confirm only intended files remain modified once conflicts resolved)
+2. git add -A
+3. git commit -m "Merge main into $branch (resolve conflicts for PR #$pr)"
+4. git push origin $branch
+5. Post a short summary of the conflict resolution to the PR so the reviewer sees what
+   changed and how conflicts were resolved:
+   gh pr comment "$pr" --repo "$GITHUB_REPO" --body "<concise summary>"
+
+Do not create a new PR. Do not ask for confirmation.
+EOF
+}
+
 # ------------------------------------------------------- actions -------'
 start_issue() {
     local issue="$1" branch title body
@@ -398,6 +466,17 @@ check_comments() {
     fi
 
     ensure_worktree "$branch"
+
+    # If the PR has drifted from the base branch and now conflicts, resolve those
+    # conflicts before processing any new review comments so the branch stays clean.
+    if pr_has_merge_conflicts "$pr"; then
+        if resolve_merge_conflicts "$pr" "$issue" "$branch"; then
+            log "Resolved merge conflicts on PR #$pr (issue #$issue)"
+        else
+            log "Failed to resolve merge conflicts on PR #$pr; will retry next run"
+            return 0
+        fi
+    fi
 
     # Build a lookup of comment id -> "author<tab>body" from the list endpoints.
     local -A details
