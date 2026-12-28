@@ -102,6 +102,22 @@ const SERVICES: Service[] = [
       <polyline points="10 9 9 9 8 9"/>
     </svg>`,
   },
+  {
+    name: 'Deploy',
+    description: 'Deploy a git branch to the mine server',
+    url: 'deploy.html',
+    displayUrl: '/deploy.html',
+    logIcon: true,
+    external: false,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="6" cy="6" r="3"/>
+      <circle cx="6" cy="18" r="3"/>
+      <path d="M6 9v6"/>
+      <path d="M6 6h5a3 3 0 0 1 3 3v6"/>
+      <circle cx="18" cy="18" r="3"/>
+      <circle cx="18" cy="6" r="3"/>
+    </svg>`,
+  },
 ];
 
 function renderServices(services: Service[]): void {

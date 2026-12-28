@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lightweight HTTP API and static renderer for homelab log.html."""
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email.parser import BytesParser
 from email.policy import default as email_policy
 import html
@@ -10,8 +10,13 @@ import ipaddress
 import json
 import os
 import re
+import shlex
+import subprocess
 import threading
+import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 
 from md import render_markdown
@@ -19,16 +24,35 @@ from md import render_markdown
 DATA_DIR = os.environ.get("LOG_DATA_DIR", "/app")
 LOGS_JSON_PATH = os.path.join(DATA_DIR, "logs.json")
 CATEGORIES_JSON_PATH = os.path.join(DATA_DIR, "categories.json")
+ELASTICSEARCH_URL = os.environ.get("ELASTICSEARCH_URL", "http://elasticsearch:9200").rstrip("/")
+ES_LOGS_INDEX = os.environ.get("ELASTICSEARCH_LOGS_INDEX", "homelab-logs")
+ES_META_INDEX = os.environ.get("ELASTICSEARCH_META_INDEX", "homelab-log-meta")
 UPLOAD_DIR = os.environ.get("LOG_UPLOAD_DIR", os.path.join(DATA_DIR, "uploads"))
 LOG_HTML_PATH = os.environ.get("LOG_HTML_PATH", "/app/log.html")
 PORT = int(os.environ.get("PORT", "8085"))
-MAX_ENTRIES = 500
+MAX_ENTRIES = 10000
 DEFAULT_PAGE_SIZE = 10
 MAX_PAGE_SIZE = 100
 MAX_BODY_BYTES = 131072
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024
 MAX_MESSAGE_CHARS = 20000
 DEFAULT_CATEGORIES = ["Note", "Maintenance", "Update", "Incident", "Setup", "Test"]
+
+# --- Deploy integration (host-side git + docker via SSH) ---
+# Endpoints are only usable when an SSH key is present at DEPLOY_SSH_KEY.
+# See AGENT.md "Deploy page" for host setup instructions.
+DEPLOY_SSH_KEY = os.environ.get("DEPLOY_SSH_KEY", os.path.join(DATA_DIR, "deploy_key"))
+DEPLOY_KNOWN_HOSTS = os.environ.get("DEPLOY_KNOWN_HOSTS", os.path.join(DATA_DIR, "known_hosts"))
+DEPLOY_SSH_USER = os.environ.get("DEPLOY_SSH_USER", "dayna")
+DEPLOY_HOST = os.environ.get("DEPLOY_HOST", "host.docker.internal")
+DEPLOY_SSH_PORT = int(os.environ.get("DEPLOY_SSH_PORT", "22"))
+DEPLOY_REMOTE = os.environ.get("DEPLOY_REMOTE", "origin")
+DEPLOY_REPO_DIR = os.environ.get("DEPLOY_REPO_DIR", "/home/dayna/Documents/homeserver")
+DEPLOY_TIMEOUT = int(os.environ.get("DEPLOY_TIMEOUT", "180"))
+
+_LOCK = threading.Lock()
+_DEPLOY_LOCK = threading.Lock()
+_LAST_DEPLOY: dict = {}
 
 INITIAL_ENTRIES = [
     {
@@ -49,8 +73,6 @@ INITIAL_ENTRIES = [
     },
 ]
 
-_LOCK = threading.Lock()
-
 
 def _is_local_ip(raw_ip: str) -> bool:
     """Return True if raw_ip belongs to loopback, link-local, or RFC1918/ULA space."""
@@ -65,30 +87,303 @@ def _is_local_ip(raw_ip: str) -> bool:
     return addr.is_private or addr.is_loopback or addr.is_link_local
 
 
+class DeployError(RuntimeError):
+    """Raised when a host-side deploy/git/ssh command fails."""
+
+
+def _deploy_configured() -> bool:
+    """Deploy is only available when an SSH key exists and host/user are set."""
+    return bool(DEPLOY_SSH_USER and DEPLOY_HOST and os.path.exists(DEPLOY_SSH_KEY))
+
+
+def _valid_branch(branch: str) -> bool:
+    """Strictly validate a branch name to prevent shell injection."""
+    if not branch or len(branch) > 255:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9._/-]+", branch):
+        return False
+    if branch.startswith(("-", ".", "/")) or ".." in branch or "@{" in branch or "//" in branch:
+        return False
+    return True
+
+
+def _ssh_base_args() -> list[str]:
+    return [
+        "ssh",
+        "-i", DEPLOY_SSH_KEY,
+        "-p", str(DEPLOY_SSH_PORT),
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "UserKnownHostsFile={}".format(DEPLOY_KNOWN_HOSTS),
+        "-o", "ConnectTimeout=10",
+        "-o", "LogLevel=ERROR",
+        "{}@{}".format(DEPLOY_SSH_USER, DEPLOY_HOST),
+    ]
+
+
+def _run_host(remote_command: str, timeout: int = DEPLOY_TIMEOUT) -> str:
+    """Run a command on the host over SSH; raise DeployError on failure."""
+    if not _deploy_configured():
+        raise DeployError("Deploy is not configured (missing SSH key).")
+    args = list(_ssh_base_args())
+    args.append(remote_command)
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise DeployError("ssh client not found inside the container.")
+    except subprocess.TimeoutExpired:
+        raise DeployError("Deploy command timed out on the host.")
+    if proc.returncode != 0:
+        raise DeployError((proc.stderr or proc.stdout or "").strip()
+                          or "Deploy command failed on the host.")
+    return (proc.stdout or "").strip()
+
+
+def _list_deploy_branches() -> tuple[str, str, list[str]]:
+    """Fetch origin, report what's live in the deploy worktree, and list branches."""
+    repo = shlex.quote(DEPLOY_REPO_DIR)
+    state = shlex.quote(f"{DEPLOY_REPO_DIR}/.deploy")
+    remote_cmd = (
+        f"set -e\n"
+        f"cd {repo}\n"
+        f"git fetch {DEPLOY_REMOTE} --prune --quiet\n"
+        f"if [ -f {state}/branch ]; then printf 'CURRENT=%s\\n' \"$(cat {state}/branch)\"; else printf 'CURRENT=\\n'; fi\n"
+        f"if [ -f {state}/sha ]; then printf 'SHA=%s\\n' \"$(cat {state}/sha)\"; else printf 'SHA=\\n'; fi\n"
+        f"git for-each-ref --format='%(refname:strip=2)' refs/remotes/{DEPLOY_REMOTE}/\n"
+    )
+    output = _run_host(remote_cmd)
+    current = ""
+    sha = ""
+    branches: list[str] = []
+    for line in output.splitlines():
+        line = line.rstrip("\r\n")
+        if line.startswith("CURRENT="):
+            current = line[len("CURRENT="):]
+        elif line.startswith("SHA="):
+            sha = line[len("SHA="):]
+        elif line.startswith(f"{DEPLOY_REMOTE}/") and not line.endswith("/HEAD"):
+            branches.append(line[len(f"{DEPLOY_REMOTE}/"):])
+    seen: set[str] = set()
+    unique = [b for b in branches if not (b in seen or seen.add(b))]
+    return current, sha, unique
+
+
+def _run_deploy_branch(branch: str) -> str:
+    """Deploy a branch into an isolated worktree and recreate the stack on the host."""
+    repo = shlex.quote(DEPLOY_REPO_DIR)
+    safe_branch = shlex.quote(branch)
+    script = shlex.quote(f"{DEPLOY_REPO_DIR}/nginx/log-api/deploy.sh")
+    remote_cmd = f"bash {script} {safe_branch}"
+    return _run_host(remote_cmd, timeout=DEPLOY_TIMEOUT)
+
+
+def _deploy_worker(branch: str) -> None:
+    """Run a deploy in the background and record the final status."""
+    try:
+        output = _run_deploy_branch(branch)
+        state = {"branch": branch, "status": "done",
+                 "error": "", "output": (output or "")[-500:], "at": time.time()}
+    except DeployError as exc:
+        state = {"branch": branch, "status": "error", "error": str(exc),
+                 "output": "", "at": time.time()}
+    except Exception as exc:  # pragma: no cover - defensive catch
+        state = {"branch": branch, "status": "error", "error": str(exc),
+                 "output": "", "at": time.time()}
+    with _DEPLOY_LOCK:
+        _LAST_DEPLOY.clear()
+        _LAST_DEPLOY.update(state)
+
+
+class ElasticsearchError(RuntimeError):
+    """Raised when an Elasticsearch request fails."""
+
+
+def _es_request(
+    method: str,
+    path: str,
+    body: dict | None = None,
+    ignore_statuses: tuple[int, ...] = (),
+    raw_body: bytes | None = None,
+    content_type: str = "application/json",
+) -> tuple[int, dict]:
+    """Perform an Elasticsearch HTTP request and return (status, parsed JSON)."""
+    data = raw_body
+    if data is None and body is not None:
+        data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(ELASTICSEARCH_URL + path, data=data, method=method)
+    if data is not None:
+        req.add_header("Content-Type", content_type)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read()
+            parsed = json.loads(raw.decode("utf-8")) if raw else {}
+            return resp.status, parsed
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        if exc.code in ignore_statuses:
+            try:
+                parsed = json.loads(raw.decode("utf-8")) if raw else {}
+            except json.JSONDecodeError:
+                parsed = {}
+            return exc.code, parsed
+        raise ElasticsearchError(
+            f"Elasticsearch {method} {path} failed ({exc.code}): {raw[:300]!r}"
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        raise ElasticsearchError(f"Elasticsearch {method} {path} failed: {exc}") from exc
+
+
+def _es_ensure_index(index: str, body: dict) -> None:
+    """Create an Elasticsearch index if it does not already exist."""
+    status, _ = _es_request("GET", f"/{index}", ignore_statuses=(404,))
+    if status == 404:
+        _es_request("PUT", f"/{index}", body, ignore_statuses=(400,))
+
+
+def _es_ensure_indices() -> None:
+    """Ensure the logs and metadata indices exist."""
+    _es_ensure_index(
+        ES_LOGS_INDEX,
+        {
+            "mappings": {
+                "properties": {
+                    "id": {"type": "keyword"},
+                    "timestamp": {"type": "keyword"},
+                    "badge": {"type": "keyword"},
+                    "author": {"type": "keyword"},
+                    "title": {
+                        "type": "text",
+                        "fields": {"keyword": {"type": "keyword", "ignore_above": 256}},
+                    },
+                    "message": {"type": "text"},
+                    "prompt_id": {"type": "keyword"},
+                    "created": {"type": "date"},
+                }
+            }
+        },
+    )
+    # Add prompt_id to pre-existing indices created before prompt IDs existed.
+    _es_request(
+        "PUT",
+        f"/{ES_LOGS_INDEX}/_mapping",
+        {"properties": {"prompt_id": {"type": "keyword"}}},
+        ignore_statuses=(400,),
+    )
+    _es_ensure_index(ES_META_INDEX, {"mappings": {"properties": {"categories": {"type": "keyword"}}}})
+
+
+def _es_get_meta() -> dict | None:
+    """Return the metadata document (categories, seeded flag) if present."""
+    status, data = _es_request(
+        "GET", f"/{ES_META_INDEX}/_doc/categories", ignore_statuses=(404,)
+    )
+    if status == 404 or not data.get("found"):
+        return None
+    return data.get("_source") if isinstance(data.get("_source"), dict) else None
+
+
+def _es_save_meta(categories: list[str], seeded: bool = True) -> None:
+    """Persist the metadata document to Elasticsearch."""
+    _es_request(
+        "PUT",
+        f"/{ES_META_INDEX}/_doc/categories?refresh=true",
+        {"seeded": seeded, "categories": categories},
+    )
+
+
+def _entries_from_search(data: dict) -> list[dict]:
+    """Convert Elasticsearch search hits into log entry dicts."""
+    entries = []
+    for hit in data.get("hits", {}).get("hits", []):
+        source = hit.get("_source") or {}
+        entry = dict(source)
+        entry.pop("created", None)
+        if not entry.get("id"):
+            entry["id"] = hit.get("_id")
+        entries.append(entry)
+    return entries
+
+
 def _load_entries() -> list[dict]:
-    """Load persisted log entries, initializing defaults if missing."""
-    if not os.path.exists(LOGS_JSON_PATH):
-        _save_entries(INITIAL_ENTRIES)
-        return list(INITIAL_ENTRIES)
-    with open(LOGS_JSON_PATH, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-    return data if isinstance(data, list) else []
+    """Load persisted log entries from Elasticsearch."""
+    _, data = _es_request(
+        "POST",
+        f"/{ES_LOGS_INDEX}/_search",
+        {
+            "size": MAX_ENTRIES,
+            "query": {"match_all": {}},
+            "sort": [{"created": {"order": "desc"}}],
+        },
+    )
+    return _entries_from_search(data)
 
 
-def _save_entries(entries: list[dict]) -> None:
-    """Atomically write entries to logs.json."""
-    tmp_path = LOGS_JSON_PATH + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(entries[:MAX_ENTRIES], fh, indent=2)
-    os.replace(tmp_path, LOGS_JSON_PATH)
+def _insert_entry(entry: dict) -> None:
+    """Index a single log entry and prune anything beyond MAX_ENTRIES."""
+    doc = dict(entry)
+    doc["created"] = datetime.now(timezone.utc).isoformat()
+    _es_request(
+        "PUT",
+        f"/{ES_LOGS_INDEX}/_doc/{urllib.parse.quote(str(entry['id']), safe='')}?refresh=true",
+        doc,
+    )
+    _, data = _es_request(
+        "POST",
+        f"/{ES_LOGS_INDEX}/_search",
+        {"size": 0, "track_total_hits": True, "query": {"match_all": {}}},
+    )
+    total = int(data.get("hits", {}).get("total", {}).get("value", 0))
+    extra = total - MAX_ENTRIES
+    if extra <= 0:
+        return
+    _, oldest = _es_request(
+        "POST",
+        f"/{ES_LOGS_INDEX}/_search",
+        {
+            "size": min(extra, 1000),
+            "query": {"match_all": {}},
+            "sort": [{"created": {"order": "asc"}}],
+            "_source": False,
+        },
+    )
+    for hit in oldest.get("hits", {}).get("hits", []):
+        _es_request(
+            "DELETE",
+            f"/{ES_LOGS_INDEX}/_doc/{urllib.parse.quote(str(hit.get('_id')), safe='')}?refresh=true",
+            ignore_statuses=(404,),
+        )
 
 
-def _save_categories(categories: list[str]) -> None:
-    """Atomically write categories to categories.json."""
-    tmp_path = CATEGORIES_JSON_PATH + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(categories, fh, indent=2)
-    os.replace(tmp_path, CATEGORIES_JSON_PATH)
+def _delete_entry(entry_id: str) -> bool:
+    """Delete a log entry by id; return False if it did not exist."""
+    status, _ = _es_request(
+        "DELETE",
+        f"/{ES_LOGS_INDEX}/_doc/{urllib.parse.quote(entry_id, safe='')}?refresh=true",
+        ignore_statuses=(404,),
+    )
+    return status != 404
+
+
+def _bulk_index_entries(entries: list[dict]) -> None:
+    """Index multiple entries in one bulk request (used for one-time migration)."""
+    if not entries:
+        return
+    lines: list[str] = []
+    base = time.time()
+    for index, entry in enumerate(entries[:MAX_ENTRIES]):
+        doc = dict(entry)
+        entry_id = str(doc.get("id") or uuid.uuid4().hex[:12])
+        doc["id"] = entry_id
+        doc["created"] = datetime.fromtimestamp(base - index, tz=timezone.utc).isoformat()
+        lines.append(json.dumps({"index": {"_index": ES_LOGS_INDEX, "_id": entry_id}}))
+        lines.append(json.dumps(doc))
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+    _es_request(
+        "POST",
+        "/_bulk?refresh=true",
+        raw_body=payload,
+        content_type="application/x-ndjson",
+    )
 
 
 def _merge_category(categories: list[str], candidate: str) -> bool:
@@ -103,24 +398,57 @@ def _merge_category(categories: list[str], candidate: str) -> bool:
     return True
 
 
-def _load_categories(entries: list[dict] | None = None) -> list[str]:
-    """Load persisted categories, seeding defaults and any categories found in entries."""
-    changed = False
-    if not os.path.exists(CATEGORIES_JSON_PATH):
-        categories = list(DEFAULT_CATEGORIES)
-        changed = True
-    else:
-        with open(CATEGORIES_JSON_PATH, "r", encoding="utf-8") as fh:
-            raw = json.load(fh)
-        categories = [str(item).strip()[:30] for item in raw if str(item).strip()] if isinstance(raw, list) else list(DEFAULT_CATEGORIES)
+def _es_get_badges() -> list[str]:
+    """Return distinct badge values from the logs index."""
+    _, data = _es_request(
+        "POST",
+        f"/{ES_LOGS_INDEX}/_search",
+        {
+            "size": 0,
+            "aggs": {"badges": {"terms": {"field": "badge", "size": 1000}}},
+        },
+    )
+    buckets = data.get("aggregations", {}).get("badges", {}).get("buckets", [])
+    return [str(bucket.get("key")) for bucket in buckets if bucket.get("key")]
 
-    if entries is not None:
-        for entry in entries:
-            if _merge_category(categories, str(entry.get("badge", ""))):
-                changed = True
+
+def _load_categories(entries: list[dict] | None = None) -> list[str]:
+    """Return categories that currently exist in log entries, pruning stale ones."""
+    meta = _es_get_meta()
+    changed = meta is None
+    raw = meta.get("categories") if meta else None
+    if isinstance(raw, list):
+        stored = [str(item).strip()[:30] for item in raw if str(item).strip()]
+    else:
+        stored = list(DEFAULT_CATEGORIES)
+
+    if entries is None:
+        badges = _es_get_badges()
+    else:
+        badges = [str(entry.get("badge", "")) for entry in entries]
+
+    badge_by_lower: dict[str, str] = {}
+    for badge in badges:
+        cleaned = badge.strip()[:30]
+        if cleaned and cleaned.lower() not in badge_by_lower:
+            badge_by_lower[cleaned.lower()] = cleaned
+
+    categories: list[str] = []
+    seen: set[str] = set()
+    for cat in stored:
+        key = cat.lower()
+        if key in badge_by_lower and key not in seen:
+            categories.append(badge_by_lower[key])
+            seen.add(key)
+    if len(categories) != len(stored):
+        changed = True
+
+    for badge in badges:
+        if _merge_category(categories, badge):
+            changed = True
 
     if changed:
-        _save_categories(categories)
+        _es_save_meta(categories)
     return categories
 
 
@@ -163,58 +491,124 @@ def _normalize_categories(values) -> list[str]:
     return result
 
 
-def _filter_entries(
-    entries: list[dict],
-    include_categories: list[str] | str | None,
-    exclude_categories: list[str] | str | None,
+def _category_filter_clause(categories: list[str]) -> dict:
+    """Build a case-insensitive match-any clause for badge values."""
+    return {
+        "bool": {
+            "should": [
+                {"term": {"badge": {"value": cat, "case_insensitive": True}}}
+                for cat in categories
+            ],
+            "minimum_should_match": 1,
+        }
+    }
+
+
+def _build_log_search_query(
+    includes: list[str],
+    excludes: list[str],
     date_from: str,
     date_to: str,
-) -> list[dict]:
-    """Apply category include/exclude and inclusive date-range filters to entries."""
-    includes = {c.lower() for c in _normalize_categories(include_categories)}
-    excludes = {c.lower() for c in _normalize_categories(exclude_categories)}
-    filtered = []
-    for entry in entries:
-        badge = str(entry.get("badge", "")).lower()
-        if includes and badge not in includes:
-            continue
-        if excludes and badge in excludes:
-            continue
-        if date_from or date_to:
-            day = str(entry.get("timestamp", ""))[:10]
-            try:
-                datetime.strptime(day, "%Y-%m-%d")
-            except ValueError:
-                continue
-            if date_from and day < date_from:
-                continue
-            if date_to and day > date_to:
-                continue
-        filtered.append(entry)
-    return filtered
+    search: str = "",
+    prompt_id: str = "",
+) -> dict:
+    """Build an Elasticsearch query for category, date, prompt, and text filters."""
+    filters: list[dict] = []
+    must_not: list[dict] = []
+
+    if prompt_id:
+        filters.append({"term": {"prompt_id": prompt_id}})
+    if includes:
+        filters.append(_category_filter_clause(includes))
+    if excludes:
+        must_not.append(_category_filter_clause(excludes))
+    if date_from or date_to:
+        bounds: dict[str, str] = {}
+        if date_from:
+            bounds["gte"] = date_from
+        if date_to:
+            next_day = datetime.strptime(date_to, "%Y-%m-%d") + timedelta(days=1)
+            bounds["lt"] = next_day.strftime("%Y-%m-%d")
+        filters.append({"range": {"timestamp": bounds}})
+    if search:
+        filters.append(
+            {
+                "multi_match": {
+                    "query": search,
+                    "fields": ["title^2", "message", "author", "badge", "timestamp", "prompt_id"],
+                    "type": "cross_fields",
+                    "operator": "and",
+                }
+            }
+        )
+
+    if not filters and not must_not:
+        return {"match_all": {}}
+    bool_query: dict = {}
+    if filters:
+        bool_query["filter"] = filters
+    if must_not:
+        bool_query["must_not"] = must_not
+    return {"bool": bool_query}
 
 
-def _paginate_entries(entries: list[dict], page: int, page_size: int) -> tuple[list[dict], dict]:
-    """Return a single page of entries and pagination metadata."""
-    total = len(entries)
+def _search_entries_page(
+    page: int,
+    page_size: int,
+    includes: list[str],
+    excludes: list[str],
+    date_from: str,
+    date_to: str,
+    search: str = "",
+    prompt_id: str = "",
+) -> tuple[list[dict], dict]:
+    """Run a filtered, paginated Elasticsearch search and return entries plus metadata."""
+    query = _build_log_search_query(includes, excludes, date_from, date_to, search, prompt_id)
+
+    def run_search(page_number: int) -> dict:
+        _, data = _es_request(
+            "POST",
+            f"/{ES_LOGS_INDEX}/_search",
+            {
+                "from": max(page_number - 1, 0) * page_size,
+                "size": page_size,
+                "track_total_hits": True,
+                "query": query,
+                "sort": [{"created": {"order": "desc"}}],
+                "aggs": {
+                    "total_all": {
+                        "global": {},
+                        "aggs": {"count": {"value_count": {"field": "id"}}},
+                    }
+                },
+            },
+        )
+        return data
+
+    data = run_search(page)
+    total = int(data.get("hits", {}).get("total", {}).get("value", 0))
     total_pages = (total + page_size - 1) // page_size
     if total_pages == 0:
-        page = 1
+        clamped_page = 1
     else:
-        page = min(max(page, 1), total_pages)
-    start = (page - 1) * page_size if total else 0
-    page_entries = entries[start:start + page_size]
-    metadata = {
-        "page": page,
+        clamped_page = min(max(page, 1), total_pages)
+    if clamped_page != page:
+        data = run_search(clamped_page)
+
+    total_all = int(
+        data.get("aggregations", {}).get("total_all", {}).get("count", {}).get("value", 0)
+    )
+    pagination = {
+        "page": clamped_page,
         "page_size": page_size,
         "total": total,
         "total_pages": total_pages,
+        "total_all": total_all,
     }
-    return page_entries, metadata
+    return _entries_from_search(data), pagination
 
 
 def _build_logs_payload(
-    entries: list[dict],
     categories: list[str],
     version: str,
     page: int = 1,
@@ -223,13 +617,17 @@ def _build_logs_payload(
     exclude_categories: list[str] | None = None,
     date_from: str = "",
     date_to: str = "",
+    search: str = "",
+    prompt_id: str = "",
 ) -> dict:
-    """Build a paginated, filtered /api/logs response payload."""
+    """Build a paginated, filtered /api/logs response payload using Elasticsearch."""
     includes = _normalize_categories(include_categories)
     excludes = _normalize_categories(exclude_categories)
-    filtered = _filter_entries(entries, includes, excludes, date_from, date_to)
-    page_entries, pagination = _paginate_entries(filtered, page, page_size)
-    pagination["total_all"] = len(entries)
+    search = str(search or "").strip()[:200]
+    prompt_id = str(prompt_id or "").strip()[:64]
+    page_entries, pagination = _search_entries_page(
+        page, page_size, includes, excludes, date_from, date_to, search, prompt_id
+    )
     return {
         "entries": _serialize_entries(page_entries),
         "categories": categories,
@@ -240,6 +638,8 @@ def _build_logs_payload(
             "exclude": excludes,
             "date_from": date_from,
             "date_to": date_to,
+            "search": search,
+            "prompt_id": prompt_id,
         },
     }
 
@@ -315,17 +715,63 @@ def _public_base_url(headers) -> str:
 
 
 def _get_logs_version() -> str:
-    """Return a lightweight version token derived from logs.json mtime and size."""
-    try:
-        st = os.stat(LOGS_JSON_PATH)
-        return f"{st.st_mtime_ns}:{st.st_size}"
-    except OSError:
-        return "0:0"
+    """Return a lightweight version token derived from Elasticsearch index state."""
+    _, data = _es_request(
+        "POST",
+        f"/{ES_LOGS_INDEX}/_search",
+        {
+            "size": 0,
+            "track_total_hits": True,
+            "query": {"match_all": {}},
+            "aggs": {"latest": {"max": {"field": "created"}}},
+        },
+    )
+    total = int(data.get("hits", {}).get("total", {}).get("value", 0))
+    latest = data.get("aggregations", {}).get("latest", {}).get("value")
+    latest_token = str(int(latest)) if isinstance(latest, (int, float)) else "0"
+    return f"{total}:{latest_token}"
+
+
+def _initialize_storage() -> None:
+    """Create indices and migrate existing JSON data on first run."""
+    _es_ensure_indices()
+    if _es_get_meta() is not None:
+        return
+
+    entries: list[dict] = []
+    if os.path.exists(LOGS_JSON_PATH):
+        try:
+            with open(LOGS_JSON_PATH, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, list):
+                entries = [item for item in loaded if isinstance(item, dict)]
+        except (OSError, json.JSONDecodeError):
+            entries = []
+    else:
+        entries = [dict(item) for item in INITIAL_ENTRIES]
+
+    categories: list[str] = []
+    if os.path.exists(CATEGORIES_JSON_PATH):
+        try:
+            with open(CATEGORIES_JSON_PATH, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, list):
+                categories = [str(item).strip()[:30] for item in raw if str(item).strip()]
+        except (OSError, json.JSONDecodeError):
+            categories = []
+    if not categories:
+        categories = list(DEFAULT_CATEGORIES)
+    for entry in entries:
+        _merge_category(categories, str(entry.get("badge", "")))
+
+    _bulk_index_entries(entries)
+    _es_save_meta(categories)
 
 
 def _sync_storage() -> list[dict]:
-    """Initialize logs.json and categories.json under lock."""
+    """Initialize Elasticsearch indices and seed/migrate data under lock."""
     with _LOCK:
+        _initialize_storage()
         entries = _load_entries()
         _load_categories(entries)
         return entries
@@ -441,6 +887,9 @@ class LogRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "Invalid 'to' date; expected YYYY-MM-DD."})
             return None
 
+        search = (first("q", "") or first("search", "")).strip()[:200]
+        prompt_id = first("prompt_id", "").strip()[:64]
+
         return {
             "page": page,
             "page_size": page_size,
@@ -448,6 +897,8 @@ class LogRequestHandler(BaseHTTPRequestHandler):
             "exclude_categories": exclude_categories,
             "date_from": date_from,
             "date_to": date_to,
+            "search": search,
+            "prompt_id": prompt_id,
         }
 
     def do_GET(self) -> None:
@@ -455,34 +906,65 @@ class LogRequestHandler(BaseHTTPRequestHandler):
             return
         path = urllib.parse.urlparse(self.path).path
         if path == "/api/version":
-            self._send_json(200, {"version": _get_logs_version()})
+            try:
+                version = _get_logs_version()
+            except ElasticsearchError as exc:
+                self._send_json(500, {"error": str(exc)})
+                return
+            self._send_json(200, {"version": version})
             return
         if path == "/api/logs":
             params = self._parse_log_query()
             if params is None:
                 return
-            with _LOCK:
-                entries = _load_entries()
-                categories = _load_categories(entries)
-                version = _get_logs_version()
-            payload = _build_logs_payload(
-                entries,
-                categories,
-                version,
-                page=params["page"],
-                page_size=params["page_size"],
-                include_categories=params["include_categories"],
-                exclude_categories=params["exclude_categories"],
-                date_from=params["date_from"],
-                date_to=params["date_to"],
-            )
+            try:
+                with _LOCK:
+                    categories = _load_categories()
+                    version = _get_logs_version()
+                    payload = _build_logs_payload(
+                        categories,
+                        version,
+                        page=params["page"],
+                        page_size=params["page_size"],
+                        include_categories=params["include_categories"],
+                        exclude_categories=params["exclude_categories"],
+                        date_from=params["date_from"],
+                        date_to=params["date_to"],
+                        search=params["search"],
+                        prompt_id=params["prompt_id"],
+                    )
+            except ElasticsearchError as exc:
+                self._send_json(500, {"error": str(exc)})
+                return
             self._send_json(200, payload)
             return
         if path == "/api/categories":
-            with _LOCK:
-                entries = _load_entries()
-                categories = _load_categories(entries)
+            try:
+                with _LOCK:
+                    categories = _load_categories()
+            except ElasticsearchError as exc:
+                self._send_json(500, {"error": str(exc)})
+                return
             self._send_json(200, {"categories": categories})
+            return
+        if path == "/api/branches":
+            if not _deploy_configured():
+                self._send_json(200, {"configured": False, "branches": [],
+                                      "current_branch": "", "current_sha": "",
+                                      "error": "Deploy not configured."})
+                return
+            try:
+                current, sha, branches = _list_deploy_branches()
+            except DeployError as exc:
+                self._send_json(502, {"error": str(exc)})
+                return
+            self._send_json(200, {"configured": True, "branches": branches,
+                                  "current_branch": current, "current_sha": sha})
+            return
+        if path == "/api/deploy":
+            with _DEPLOY_LOCK:
+                status = dict(_LAST_DEPLOY)
+            self._send_json(200, {"configured": _deploy_configured(), **status})
             return
         if path in ("/", "/log.html"):
             try:
@@ -635,13 +1117,10 @@ class LogRequestHandler(BaseHTTPRequestHandler):
                     fh.write(html_document)
                 os.replace(html_tmp, html_path)
 
-                entries = _load_entries()
-                entries.insert(0, entry)
-                entries = entries[:MAX_ENTRIES]
-                _save_entries(entries)
-                categories = _load_categories(entries)
+                _insert_entry(entry)
+                categories = _load_categories()
                 version = _get_logs_version()
-        except OSError as exc:
+        except (OSError, ElasticsearchError) as exc:
             self._send_json(500, {"error": f"Failed to save upload: {exc}"})
             return
 
@@ -666,6 +1145,27 @@ class LogRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/upload":
             self._handle_upload()
             return
+        if path == "/api/deploy":
+            if not _deploy_configured():
+                self._send_json(503, {"error": "Deploy is not configured. See AGENT.md for host setup."})
+                return
+            payload = self._parse_body()
+            if payload is None:
+                return
+            branch = str(payload.get("branch", "")).strip()
+            if not _valid_branch(branch):
+                self._send_json(400, {"error": "Invalid branch name."})
+                return
+            with _DEPLOY_LOCK:
+                if _LAST_DEPLOY.get("status") == "running":
+                    self._send_json(409, {"error": "A deployment is already in progress."})
+                    return
+                _LAST_DEPLOY.clear()
+                _LAST_DEPLOY.update({"branch": branch, "status": "running",
+                                     "error": "", "output": "", "at": time.time()})
+            threading.Thread(target=_deploy_worker, args=(branch,), daemon=True).start()
+            self._send_json(202, {"status": "started", "branch": branch})
+            return
         if path == "/api/preview":
             payload = self._parse_body()
             if payload is None:
@@ -686,6 +1186,7 @@ class LogRequestHandler(BaseHTTPRequestHandler):
         raw_badge = payload.get("badge") if payload.get("badge") is not None else payload.get("category", "Note")
         badge = (str(raw_badge).strip() or "Note")[:30]
         author = str(payload.get("author", "")).strip()[:50]
+        prompt_id = str(payload.get("prompt_id", "")).strip()[:64]
 
         if not title or not message:
             self._send_json(400, {"error": "Both 'title' and 'message' are required."})
@@ -699,15 +1200,18 @@ class LogRequestHandler(BaseHTTPRequestHandler):
             "title": title,
             "message": message,
         }
+        if prompt_id:
+            entry["prompt_id"] = prompt_id
 
-        with _LOCK:
-            entries = _load_entries()
-            entries.insert(0, entry)
-            entries = entries[:MAX_ENTRIES]
-            _save_entries(entries)
-            categories = _load_categories(entries)
-            version = _get_logs_version()
-            payload = _build_logs_payload(entries, categories, version)
+        try:
+            with _LOCK:
+                _insert_entry(entry)
+                categories = _load_categories()
+                version = _get_logs_version()
+                payload = _build_logs_payload(categories, version)
+        except ElasticsearchError as exc:
+            self._send_json(500, {"error": str(exc)})
+            return
         payload["entry"] = _serialize_entry(entry)
         self._send_json(201, payload)
 
@@ -725,23 +1229,32 @@ class LogRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "Missing entry id."})
             return
 
-        with _LOCK:
-            entries = _load_entries()
-            updated = [item for item in entries if item.get("id") != entry_id]
-            if len(updated) == len(entries):
-                self._send_json(404, {"error": "Log entry not found."})
-                return
-            _save_entries(updated)
-            categories = _load_categories(updated)
-            version = _get_logs_version()
-            payload = _build_logs_payload(updated, categories, version)
+        try:
+            with _LOCK:
+                if not _delete_entry(entry_id):
+                    self._send_json(404, {"error": "Log entry not found."})
+                    return
+                categories = _load_categories()
+                version = _get_logs_version()
+                payload = _build_logs_payload(categories, version)
+        except ElasticsearchError as exc:
+            self._send_json(500, {"error": str(exc)})
+            return
 
         self._send_json(200, payload)
 
 
 def main() -> None:
-    """Initialize log files and start the HTTP server."""
-    _sync_storage()
+    """Initialize Elasticsearch storage and start the HTTP server."""
+    for attempt in range(60):
+        try:
+            _sync_storage()
+            break
+        except ElasticsearchError as exc:
+            if attempt == 59:
+                raise
+            print(f"waiting for Elasticsearch: {exc}", flush=True)
+            time.sleep(2)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), LogRequestHandler)
     print(f"log-api listening on 0.0.0.0:{PORT}", flush=True)
     server.serve_forever()

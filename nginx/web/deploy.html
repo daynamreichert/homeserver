@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
+    <title>Homelab Deploy</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <div class="container">
+        <div class="top-bar">
+            <a href="index.html" class="back-link">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="19" y1="12" x2="5" y2="12"></line>
+                    <polyline points="12 19 5 12 12 5"></polyline>
+                </svg>
+                Back to Dashboard
+            </a>
+            <button type="button" id="refresh-btn" class="refresh-btn">Refresh branches</button>
+        </div>
+
+        <header>
+            <h1>Deploy</h1>
+            <p>Check out a branch on the host and restart the nginx stack</p>
+        </header>
+
+        <div id="status-banner" class="status-banner" aria-live="polite"></div>
+
+        <section class="current-branch-panel" aria-label="Currently deployed branch">
+            <div class="current-label">Currently deployed</div>
+            <div id="current-branch" class="current-branch">Loading&hellip;</div>
+            <div id="current-sha" class="current-sha"></div>
+        </section>
+
+        <section aria-label="Deploy status">
+            <div id="deploy-progress" class="deploy-progress hidden" aria-live="polite"></div>
+        </section>
+
+        <main id="branch-list" class="branch-list" aria-label="Available branches"></main>
+
+        <footer>
+            <span>Homelab Gateway &bull; NPM</span>
+        </footer>
+    </div>
+    <script type="module" src="/src/pages/deploy.ts"></script>
+</body>
+</html>

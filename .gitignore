@@ -20,6 +20,18 @@ n8n/n8n_data/
 n8n/sandbox-tls
 
 
+# Loop state & local config
+loops/.state/
+loops/.env
+
+# Deploy SSH credentials (generated on the host, never commit)
+nginx/log-api/deploy_key
+nginx/log-api/deploy_key.pub
+nginx/log-api/known_hosts
+
+# Live deploy worktree + state (branch/sha markers live here)
+.deploy/
+
 # Logs & temporary files
 *.log
 *.swp

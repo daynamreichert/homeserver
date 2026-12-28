@@ -26,6 +26,7 @@ services:
       - ./letsencrypt:/etc/letsencrypt
       - ./web/dist/index.html:/data/nginx/default_www/index.html
       - ./web/dist/log.html:/data/nginx/default_www/log.html
+      - ./web/dist/deploy.html:/data/nginx/default_www/deploy.html
 
   log-api:
     image: 'python:3.12-alpine'
@@ -34,11 +35,27 @@ services:
       - '8085:8085'
     environment:
       TZ: "America/New_York"
+      ELASTICSEARCH_URL: "http://elasticsearch:9200"
+      ELASTICSEARCH_LOGS_INDEX: "homelab-logs"
+      ELASTICSEARCH_META_INDEX: "homelab-log-meta"
+      # Deploy integration — reach the host over SSH to run git + docker compose.
+      DEPLOY_SSH_KEY: "/app/deploy_key"
+      DEPLOY_KNOWN_HOSTS: "/app/known_hosts"
+      DEPLOY_SSH_USER: "dayna"
+      DEPLOY_HOST: "host.docker.internal"
+      DEPLOY_REPO_DIR: "/home/dayna/Documents/homeserver"
     volumes:
       - ./log-api:/app
       - ./web/dist/log.html:/app/log.html
-    command: ["python3", "/app/server.py"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # python:alpine has no ssh client; install openssh-client at container start.
+    command: ["sh", "-c", "apk add --no-cache openssh-client >/dev/null 2>&1 && python3 /app/server.py"]
+    networks:
+      - default
+      - proxy-net
 
 networks:
+  default: {}
   proxy-net:
     external: true
