@@ -127,7 +127,7 @@ ensure_worktree() {
     # Refresh remote view so we know whether the branch exists upstream.
     (cd "$ROOT_DIR" && git fetch -q origin)
 
-    if git -C "$ROOT_DIR" worktree list --porcelain | grep -q "path $WORKTREE"; then
+    if git -C "$ROOT_DIR" worktree list --porcelain | grep -qE "^worktree $WORKTREE$"; then
         (cd "$WORKTREE" && git checkout -q "$branch" 2>/dev/null || true)
         return 0
     fi
@@ -142,7 +142,7 @@ ensure_worktree() {
 
 remove_worktree() {
     local branch="$1"
-    if git -C "$ROOT_DIR" worktree list --porcelain | grep -q "path $WORKTREE"; then
+    if git -C "$ROOT_DIR" worktree list --porcelain | grep -qE "^worktree $WORKTREE$"; then
         git -C "$ROOT_DIR" worktree remove --force "$WORKTREE" >/dev/null 2>&1 || true
     fi
     git -C "$ROOT_DIR" branch -D "$branch" >/dev/null 2>&1 || true
@@ -188,6 +188,20 @@ already_known() {
         [[ -n "$k" && "$k" == "$id" ]] && { f=1; break; }
     done < <(jq -r '.known_comments[]?' "$STATE_FILE")
     [[ "$f" -eq 1 ]]
+}
+
+# Fetch all comments (top-level discussion + inline review) as tab-separated
+# lines "id<author<body" via the list endpoints (one call each). Using the list
+# endpoints avoids per-comment GET calls, which can 404 for comment ids that
+# nevertheless appear in the lists. jq @tsv escapes tabs/newlines in bodies so
+# each comment is emitted on exactly one line.
+pr_comment_details() {
+    {
+        gh api "repos/$GITHUB_REPO/issues/$1/comments" --paginate \
+            --jq '.[] | [.id, .user.login, .body] | @tsv' 2>/dev/null || true
+        gh api "repos/$GITHUB_REPO/pulls/$1/comments" --paginate \
+            --jq '.[] | [.id, .user.login, .body] | @tsv' 2>/dev/null || true
+    }
 }
 
 known_comments_json() { jq -c '.known_comments // []' "$STATE_FILE"; }
@@ -317,17 +331,18 @@ check_comments() {
 
     ensure_worktree "$branch"
 
-    local new_ids=() payload=() id author body entry
+    # Build a lookup of comment id -> "author<tab>body" from the list endpoints.
+    local -A details
+    while IFS=$'\t' read -r cid cauthor cbody; do
+        [[ -z "$cid" ]] && continue
+        details["$cid"]="$cauthor"$'\t'"$cbody"
+    done < <(pr_comment_details "$pr")
+
+    local new_ids=() id
     while IFS= read -r id; do
         [[ -z "$id" ]] && continue
         already_known "$id" && continue
         new_ids+=("$id")
-        # Pull details for the comment payload.
-        entry="$(gh api "repos/$GITHUB_REPO/issues/$pr/comments/$id" --jq \
-            '{id: .id, author: .user.login, body: .body}' 2>/dev/null \
-            || gh api "repos/$GITHUB_REPO/pulls/$pr/comments/$id" --jq \
-            '{id: .id, author: .user.login, body: .body, path: .path}' 2>/dev/null || true)"
-        [[ -n "$entry" ]] && payload+=("$entry")
     done < <(pr_comment_ids "$pr")
 
     if (( ${#new_ids[@]} == 0 )); then
@@ -337,12 +352,15 @@ check_comments() {
 
     log "Found ${#new_ids[@]} new comment(s) on PR #$pr (issue #$issue); addressing"
 
-    local payload_text=""
-    if (( ${#payload[@]} > 0 )); then
-        payload_text="$(printf '%s\n' "${payload[@]}")"
-    else
-        payload_text="(new comment ids: ${new_ids[*]})"
-    fi
+    local payload_text="" d
+    for id in "${new_ids[@]}"; do
+        d="${details[$id]:-}"
+        if [[ -n "$d" ]]; then
+            payload_text+="- id=$id author=${d%%$'\t'*} text: ${d#*$'\t'}"$'\n'
+        else
+            payload_text+="- id=$id (comment details not found)"$'\n'
+        fi
+    done
 
     if run_opencode "address PR #$pr comments (issue #$issue)" \
         "$(build_comments_prompt "$issue" "$branch" "$pr" "$payload_text")"; then
