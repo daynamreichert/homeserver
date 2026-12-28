@@ -6,6 +6,7 @@ plex/transcode/
 
 # Service runtime data & configs
 **/config/
+elasticsearch/data/
 pihole/etc-pihole/
 pihole/etc-dnsmasq.d/
 nginx/data/
