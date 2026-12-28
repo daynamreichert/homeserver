@@ -16,9 +16,10 @@
 # Optional configuration (environment or loops/.env):
 #   GITHUB_REPO      "owner/repo" to operate on (default: auto-detected via
 #                    `gh repo view`, falling back to daynamreichert/homeserver)
-#   INCLUDE_DRAFTS   also review draft PRs (default: 0 = skip drafts)
+#   INCLUDE_DRAFTS   also review draft PRs (default: 1 = include drafts;
+#                    set 0 to skip)
 #   REVIEW_SELF      also review PRs authored by the authenticated gh user
-#                    (default: 0 = skip, to avoid reviewing your own PRs)
+#                    (default: 1 = include your own PRs; set 0 to skip)
 #   OPENCODE_BIN     Path to the opencode binary (default: from PATH)
 #   OPENCODE_MODEL   Model ref for headless sessions
 #                    (default: openrouter/~deepseek/deepseek-flash-latest)
@@ -44,8 +45,8 @@ if [[ -z "$GITHUB_REPO" ]]; then
     GITHUB_REPO="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)"
 fi
 GITHUB_REPO="${GITHUB_REPO:-daynamreichert/homeserver}"
-INCLUDE_DRAFTS="${INCLUDE_DRAFTS:-0}"
-REVIEW_SELF="${REVIEW_SELF:-0}"
+INCLUDE_DRAFTS="${INCLUDE_DRAFTS:-1}"
+REVIEW_SELF="${REVIEW_SELF:-1}"
 OPENCODE_BIN="${OPENCODE_BIN:-$(command -v opencode || true)}"
 OPENCODE_BIN="${OPENCODE_BIN:-$HOME/.opencode/bin/opencode}"
 OPENCODE_MODEL="${OPENCODE_MODEL:-openrouter/~deepseek/deepseek-flash-latest}"

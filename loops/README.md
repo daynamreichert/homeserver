@@ -96,9 +96,9 @@ not fix them — it only leaves review comments.
 
 Each run:
 
-- Lists open PRs (`gh pr list --state open`). Draft PRs are skipped by default
-  (`INCLUDE_DRAFTS=1` to include them), and PRs authored by the authenticated
-  `gh` user are skipped by default (`REVIEW_SELF=1` to include them).
+- Lists open PRs (`gh pr list --state open`). Draft PRs are included by default,
+  and PRs authored by the authenticated `gh` user are included by default (set
+  `INCLUDE_DRAFTS=0` to skip drafts, `REVIEW_SELF=0` to skip your own PRs).
 - Skips any PR already recorded in `loops/.state/pr_reviewer.state.json`'s
   `reviewed` list, so each PR is reviewed once.
 - Pointing a shared worktree (`loops/.state/pr_reviewer_wt`) at the PR head
@@ -114,4 +114,5 @@ Each run:
 State lives in `pr_reviewer.state.json` (`reviewed`). Requires `gh`
 authenticated, `jq`, and `git`. Optional env: `GITHUB_REPO`, `INCLUDE_DRAFTS`,
 `REVIEW_SELF`, `OPENCODE_MODEL`, `OPENCODE_TIMEOUT`, `NTFY_URL`/
-`NOTIFY_TOPIC`.
+`NOTIFY_TOPIC`. By default it reviews all open PRs including drafts and your
+own; set `INCLUDE_DRAFTS=0` or `REVIEW_SELF=0` to narrow that.

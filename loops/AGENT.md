@@ -129,9 +129,9 @@ only if the user asked for it to be installed; otherwise document the line in
 ### `pr_reviewer.sh`
 
 - Runs every 5 minutes (documented in `loops/README.md`, not yet in cron).
-- Lists open PRs with `gh pr list --state open`; skips draft PRs by default
-  (`INCLUDE_DRAFTS=1`) and skips PRs authored by the current `gh` user by
-  default (`REVIEW_SELF=1` to include them).
+- Lists open PRs with `gh pr list --state open`; reviews all of them including
+  drafts and the current `gh` user's own PRs by default. Set `INCLUDE_DRAFTS=0`
+  to skip drafts or `REVIEW_SELF=0` to skip your own PRs.
 - Each PR is reviewed exactly once: reviewed PR numbers are kept in
   `pr_reviewer.state.json` (`reviewed`), and a PR seen there is never re-reviewed.
 - For each new PR, points the shared worktree `loops/.state/pr_reviewer_wt` at
