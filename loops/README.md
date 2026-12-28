@@ -81,6 +81,13 @@ Each run:
   (top-level discussion + inline review). Any *new* comments trigger another
   headless OpenCode session to address them and push; old comment IDs are
   remembered in `issue_fixer.state.json` so they aren't re-processed.
+- When there are no *open* review threads left (all review comments are
+  resolved or outdated by a push), marks the draft PR **ready for review** via
+  `gh pr ready`. A thread is considered open only if it is neither resolved nor
+  outdated; a push that addresses a comment auto-outdates its thread, so the PR
+  flips to ready automatically once everything is addressed. It is only marked
+  ready after the state has stayed clean continuously for `READY_GRACE_SECONDS`
+  (default 1800s / 30m); any reappearing open thread resets that timer.
 - On seeing `gh` report the issue as closed: closes any still-open draft PR,
   deletes the branch/worktree, marks the issue done, and picks up the next one.
 

@@ -17,7 +17,8 @@
 #     open issue. Does not skip ahead while the current one is open.
 #   - current issue still OPEN -> fetch the draft PR's comments (top-level
 #     + inline review). If there are any new ones, run OpenCode to address them
-#     and push. If nothing new, do nothing.
+#     and push. If nothing new, do nothing. Once no open review threads remain
+#     (all comments resolved/outdated), mark the draft PR ready for review.
 #
 # All git work happens in a dedicated worktree under .state/ so this loop never
 # disturbs the user's working tree or checked-out branch.
@@ -30,6 +31,8 @@
 #   OPENCODE_MODEL    Model ref for headless sessions
 #                     (default: openrouter/~deepseek/deepseek-flash-latest)
 #   OPENCODE_TIMEOUT  Maximum seconds per headless session (default: 1800)
+#   READY_GRACE_SECONDS  How long the PR must have no open review threads
+#                     before it is marked ready (default: 1800 = 30m)
 #   NTFY_URL          ntfy base URL for failure notifications (default: empty)
 #   NOTIFY_TOPIC      ntfy topic for notifications (default: homeserver-notifications)
 
@@ -56,6 +59,8 @@ OPENCODE_BIN="${OPENCODE_BIN:-$(command -v opencode || true)}"
 OPENCODE_BIN="${OPENCODE_BIN:-$HOME/.opencode/bin/opencode}"
 OPENCODE_MODEL="${OPENCODE_MODEL:-openrouter/~deepseek/deepseek-flash-latest}"
 OPENCODE_TIMEOUT="${OPENCODE_TIMEOUT:-1800}"
+# How long the PR must have no open review threads before it is marked ready.
+READY_GRACE_SECONDS="${READY_GRACE_SECONDS:-1800}"
 NTFY_URL="${NTFY_URL:-}"
 NTFY_URL="${NTFY_URL%/}"
 NOTIFY_TOPIC="${NOTIFY_TOPIC:-homeserver-notifications}"
@@ -87,7 +92,7 @@ init_state() {
     if [[ ! -s "$STATE_FILE" ]]; then
         local tmp
         tmp="$(mktemp "$STATE_DIR/issue_fixer.state.json.XXXXXX")"
-        jq -n '{current_issue: null, branch: null, pr: null, known_comments: [], done: []}' > "$tmp"
+        jq -n '{current_issue: null, branch: null, pr: null, known_comments: [], ready_clean_since: null, done: []}' > "$tmp"
         mv "$tmp" "$STATE_FILE"
     fi
 }
@@ -106,6 +111,7 @@ set_state() {
 current_issue() { jq -r '.current_issue // empty' "$STATE_FILE"; }
 current_branch() { jq -r '.branch // empty' "$STATE_FILE"; }
 current_pr() { jq -r '.pr // empty' "$STATE_FILE"; }
+ready_clean_since() { jq -r '.ready_clean_since // empty' "$STATE_FILE"; }
 
 is_done() {
     local n="$1" f=0
@@ -168,6 +174,65 @@ issue_title() { gh issue view "$1" --repo "$GITHUB_REPO" --json title -q .title 
 issue_body()  { gh issue view "$1" --repo "$GITHUB_REPO" --json body  -q .body  2>/dev/null || true; }
 issue_state() { gh issue view "$1" --repo "$GITHUB_REPO" --json state -q .state 2>/dev/null || echo ""; }
 pr_state()    { gh pr view "$1" --repo "$GITHUB_REPO" --json state,isDraft -q '.state' 2>/dev/null || true; }
+pr_is_draft() { gh pr view "$1" --repo "$GITHUB_REPO" --json state,isDraft -q '.isDraft' 2>/dev/null || echo "true"; }
+
+# Returns 0 (true) if the PR still has any "open" review thread. A thread counts
+# as open only if it is neither resolved nor outdated; a push that addresses a
+# thread auto-outdates it, so outdated threads are treated as handled.
+has_open_threads() {
+    local pr="$1" owner repo count
+    owner="${GITHUB_REPO%%/*}"
+    repo="${GITHUB_REPO#*/}"
+    count="$(gh api graphql -f owner="$owner" -f repo="$repo" -F number="$pr" \
+        -f query='query($owner:String!,$repo:String!,$number:Int!){ repository(owner:$owner,name:$repo){ pullRequest(number:$number){ reviewThreads(first:100){ nodes{ isOutdated isResolved } } } } }' \
+        -q '.data.repository.pullRequest.reviewThreads.nodes | [.[] | select(.isOutdated == false) | select(.isResolved == false)] | length' 2>/dev/null || echo "1")"
+    # On any error, conservatively assume there are open threads (don't flip).
+    [[ -z "$count" ]] && count="1"
+    [[ "$count" -gt 0 ]]
+}
+
+# Flip the draft PR to "ready for review" only after it has had no open review
+# threads continuously for READY_GRACE_SECONDS (default 30m). The timestamp is
+# recorded in state (ready_clean_since); any run that sees threads again resets
+# it, so the timer reflects a sustained clean state rather than a transient blip.
+mark_ready_if_clean() {
+    local pr="$1" issue="$2" now since elapsed
+    if [[ "$(pr_is_draft "$pr")" != "true" ]]; then
+        return 0
+    fi
+
+    if has_open_threads "$pr"; then
+        # Threads are open again: any existing clean timer is invalidated.
+        if [[ -n "$(ready_clean_since)" ]]; then
+            set_state --arg n "$pr" --arg i "$issue" '.ready_clean_since = null'
+            log "PR #$pr has open review threads again (issue #$issue); resetting ready timer"
+        fi
+        return 0
+    fi
+
+    now="$(date +%s)"
+    since="$(ready_clean_since)"
+    if [[ -z "$since" ]]; then
+        set_state --arg now "$now" '.ready_clean_since = ($now | tonumber)'
+        log "PR #$pr has no open review threads (issue #$issue); starting ${READY_GRACE_SECONDS}s ready timer"
+        return 0
+    fi
+
+    elapsed=$(( now - since ))
+    if (( elapsed < READY_GRACE_SECONDS )); then
+        log "PR #$pr clean for ${elapsed}s (issue #$issue); waiting ${READY_GRACE_SECONDS}s before marking ready"
+        return 0
+    fi
+
+    if gh pr ready "$pr" --repo "$GITHUB_REPO" >/dev/null 2>&1; then
+        log "Marked PR #$pr ready for review (issue #$issue)"
+        notify "Marked PR #$pr ready for review (issue #$issue)"
+        set_state '.ready_clean_since = null'
+    else
+        log "Failed to mark PR #$pr ready (issue #$issue)"
+        notify "FAILED to mark PR #$pr ready for review (issue #$issue)"
+    fi
+}
 
 remote_branch_exists() { git -C "$ROOT_DIR" show-ref --verify --quiet "refs/remotes/origin/$1"; }
 
@@ -350,6 +415,7 @@ check_comments() {
 
     if (( ${#new_ids[@]} == 0 )); then
         log "No new comments on PR #$pr (issue #$issue)"
+        mark_ready_if_clean "$pr" "$issue"
         return 0
     fi
 
@@ -374,6 +440,7 @@ check_comments() {
         set_state --argjson current "$current_json" --argjson known "$known_json" \
             '.known_comments = (($known + $current) | unique | sort | .[-200:])'
         log "Addressed ${#new_ids[@]} comment(s) on PR #$pr"
+        mark_ready_if_clean "$pr" "$issue"
     else
         log "Failed to address comments; will retry next run without marking them known"
     fi
@@ -402,7 +469,7 @@ finalize_issue() {
         remove_worktree "$branch"
     fi
     record_done "$issue"
-    set_state '.current_issue = null | .branch = null | .pr = null | .known_comments = []'
+    set_state '.current_issue = null | .branch = null | .pr = null | .known_comments = [] | .ready_clean_since = null'
     log "Marked issue #$issue done"
 }
 
