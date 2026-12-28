@@ -16,19 +16,12 @@ const filtersEl = byId<HTMLElement>('category-filters');
 const dateFromEl = byId<HTMLInputElement>('filter-date-from');
 const dateToEl = byId<HTMLInputElement>('filter-date-to');
 const clearDatesBtn = byId<HTMLButtonElement>('clear-date-filters');
+const searchEl = byId<HTMLInputElement>('filter-search');
+const clearSearchBtn = byId<HTMLButtonElement>('clear-search');
+const downloadCsvBtn = byId<HTMLButtonElement>('download-csv');
 const summaryEl = byId<HTMLElement>('results-summary');
 const paginationEl = byId<HTMLElement>('pagination');
-const formEl = byId<HTMLFormElement>('log-form');
-const titleEl = byId<HTMLInputElement>('log-title');
-const badgeSelectEl = byId<HTMLSelectElement>('log-badge');
-const badgeCustomEl = byId<HTMLInputElement>('log-badge-custom');
-const authorEl = byId<HTMLInputElement>('log-author');
-const statusEl = byId<HTMLElement>('form-status');
-const submitBtn = byId<HTMLButtonElement>('submit-btn');
-const messageEl = byId<HTMLTextAreaElement>('log-message');
-const previewEl = byId<HTMLElement>('md-preview');
-const tabWriteBtn = byId<HTMLButtonElement>('tab-write');
-const tabPreviewBtn = byId<HTMLButtonElement>('tab-preview');
+const statusEl = byId<HTMLElement>('action-status');
 
 let allEntries: LogEntry[] = [];
 let allCategories: string[] = [];
@@ -36,6 +29,8 @@ let includedCategories: string[] = [];
 let excludedCategories: string[] = [];
 let dateFrom = '';
 let dateTo = '';
+let searchQuery = '';
+let searchTimer: number | undefined;
 let currentPage = 1;
 let pageSize = 10;
 let pagination: Pagination = { page: 1, page_size: 10, total: 0, total_pages: 0, total_all: 0 };
@@ -56,37 +51,6 @@ function removeCategory(list: string[], cat: string): void {
 
 function hasCategoryFilter(): boolean {
   return includedCategories.length > 0 || excludedCategories.length > 0;
-}
-
-badgeSelectEl.addEventListener('change', () => {
-  const isCustom = badgeSelectEl.value === '__custom__';
-  badgeCustomEl.style.display = isCustom ? 'block' : 'none';
-  if (isCustom) {
-    badgeCustomEl.focus();
-  } else {
-    badgeCustomEl.value = '';
-  }
-});
-
-function renderCategorySelect(categories: string[]): void {
-  const prev = badgeSelectEl.value;
-  badgeSelectEl.replaceChildren();
-
-  for (const cat of categories) {
-    const opt = document.createElement('option');
-    opt.value = cat;
-    opt.textContent = cat;
-    badgeSelectEl.appendChild(opt);
-  }
-
-  const customOpt = document.createElement('option');
-  customOpt.value = '__custom__';
-  customOpt.textContent = '+ Custom...';
-  badgeSelectEl.appendChild(customOpt);
-
-  if (prev && (prev === '__custom__' || categories.includes(prev))) {
-    badgeSelectEl.value = prev;
-  }
 }
 
 function renderFilters(categories: string[]): void {
@@ -160,44 +124,9 @@ function syncState(data: LogsPayload): void {
     allCategories.some((cat) => cat.toLowerCase() === c.toLowerCase());
   includedCategories = includedCategories.filter(categoryExists);
   excludedCategories = excludedCategories.filter(categoryExists);
-  renderCategorySelect(allCategories);
   renderFilters(allCategories);
   renderEntries(allEntries, pagination);
 }
-
-function showWriteTab(): void {
-  tabWriteBtn.classList.add('active');
-  tabPreviewBtn.classList.remove('active');
-  messageEl.style.display = 'block';
-  previewEl.style.display = 'none';
-}
-
-async function showPreviewTab(): Promise<void> {
-  tabPreviewBtn.classList.add('active');
-  tabWriteBtn.classList.remove('active');
-  messageEl.style.display = 'none';
-  previewEl.style.display = 'block';
-  const raw = messageEl.value;
-  if (!raw.trim()) {
-    previewEl.textContent = 'Nothing to preview.';
-    return;
-  }
-  previewEl.textContent = 'Rendering preview...';
-  try {
-    const res = await fetch(`${apiBase}/api/preview`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: raw }),
-    });
-    const data = (await res.json()) as { html?: string };
-    previewEl.innerHTML = res.ok && data.html ? data.html : 'Preview unavailable.';
-  } catch {
-    previewEl.textContent = 'Could not reach log API on port 8085.';
-  }
-}
-
-tabWriteBtn.addEventListener('click', showWriteTab);
-tabPreviewBtn.addEventListener('click', () => void showPreviewTab());
 
 function setStatus(msg: string, kind: string): void {
   statusEl.textContent = msg;
@@ -266,7 +195,7 @@ function renderEntries(entries: LogEntry[], pg: Pagination | undefined): void {
   const totalAll = pg && typeof pg.total_all === 'number' ? pg.total_all : entries.length;
   const page = pg && pg.page ? pg.page : 1;
   const size = pg && pg.page_size ? pg.page_size : pageSize;
-  const hasFilters = Boolean(hasCategoryFilter() || dateFrom || dateTo);
+  const hasFilters = Boolean(hasCategoryFilter() || dateFrom || dateTo || searchQuery);
 
   if (totalCount === 0) {
     summaryEl.textContent = totalAll === 0
@@ -385,16 +314,116 @@ clearDatesBtn.addEventListener('click', () => {
   onDateFilterChange();
 });
 
-function buildLogQuery(): string {
-  const params = new URLSearchParams();
-  params.set('page', String(currentPage));
-  params.set('page_size', String(pageSize));
+function scheduleSearch(): void {
+  searchQuery = searchEl.value.trim();
+  if (searchTimer !== undefined) {
+    window.clearTimeout(searchTimer);
+  }
+  searchTimer = window.setTimeout(() => {
+    searchTimer = undefined;
+    currentPage = 1;
+    void loadEntries();
+  }, 300);
+}
+
+searchEl.addEventListener('input', scheduleSearch);
+searchEl.addEventListener('search', scheduleSearch);
+clearSearchBtn.addEventListener('click', () => {
+  if (searchTimer !== undefined) {
+    window.clearTimeout(searchTimer);
+    searchTimer = undefined;
+  }
+  searchEl.value = '';
+  searchQuery = '';
+  currentPage = 1;
+  void loadEntries();
+  searchEl.focus();
+});
+
+function appendFilterParams(params: URLSearchParams): void {
   for (const cat of includedCategories) params.append('include', cat);
   for (const cat of excludedCategories) params.append('exclude', cat);
   if (dateFrom) params.set('from', dateFrom);
   if (dateTo) params.set('to', dateTo);
+  if (searchQuery) params.set('q', searchQuery);
+}
+
+function buildLogQuery(): string {
+  const params = new URLSearchParams();
+  params.set('page', String(currentPage));
+  params.set('page_size', String(pageSize));
+  appendFilterParams(params);
   return params.toString();
 }
+
+function csvEscape(value: string): string {
+  return /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+}
+
+function buildCsv(entries: LogEntry[]): string {
+  const header = ['Timestamp', 'Category', 'Author', 'Title', 'Message'];
+  const rows = entries.map((entry) =>
+    [
+      entry.timestamp || '',
+      entry.badge || '',
+      entry.author || '',
+      entry.title || '',
+      entry.message || '',
+    ].map(csvEscape).join(','),
+  );
+  return [header.join(','), ...rows].join('\r\n') + '\r\n';
+}
+
+async function downloadResultsCsv(): Promise<void> {
+  if (downloadCsvBtn.disabled) return;
+  downloadCsvBtn.disabled = true;
+  downloadCsvBtn.textContent = 'Downloading...';
+  try {
+    const allEntriesForExport: LogEntry[] = [];
+    const exportPageSize = 100;
+    let page = 1;
+    let totalPages = 1;
+
+    do {
+      const params = new URLSearchParams();
+      params.set('page', String(page));
+      params.set('page_size', String(exportPageSize));
+      appendFilterParams(params);
+      const res = await fetch(`${apiBase}/api/logs?${params.toString()}`, { cache: 'no-store' });
+      if (!res.ok) {
+        setStatus('Failed to download results.', 'err');
+        return;
+      }
+      const data = (await res.json()) as LogsPayload;
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      allEntriesForExport.push(...entries);
+      totalPages = data.pagination?.total_pages || 1;
+      if (entries.length === 0) break;
+      page += 1;
+    } while (page <= totalPages);
+
+    const csv = buildCsv(allEntriesForExport);
+    const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const now = new Date();
+    const dateStamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    link.href = url;
+    link.download = `log-results-${dateStamp}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    setStatus(`Downloaded ${allEntriesForExport.length} ${allEntriesForExport.length === 1 ? 'entry' : 'entries'}.`, 'ok');
+  } catch {
+    setStatus('Could not reach log API on port 8085.', 'err');
+  } finally {
+    downloadCsvBtn.disabled = false;
+    downloadCsvBtn.textContent = 'Download Results';
+  }
+}
+
+downloadCsvBtn.addEventListener('click', () => void downloadResultsCsv());
 
 async function loadEntries(): Promise<void> {
   const seq = ++loadSeq;
@@ -477,52 +506,6 @@ async function deleteEntry(id: string): Promise<void> {
     setStatus('Could not reach log API on port 8085.', 'err');
   }
 }
-
-formEl.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const title = titleEl.value.trim();
-  const badge = badgeSelectEl.value === '__custom__'
-    ? badgeCustomEl.value.trim()
-    : badgeSelectEl.value;
-  const author = authorEl.value.trim();
-  const message = messageEl.value.trim();
-
-  if (!title || !message) {
-    setStatus('Title and details are required.', 'err');
-    return;
-  }
-  if (!badge) {
-    setStatus('Please enter a custom category.', 'err');
-    badgeCustomEl.focus();
-    return;
-  }
-
-  submitBtn.disabled = true;
-  setStatus('Posting...', '');
-
-  try {
-    const res = await fetch(`${apiBase}/api/logs`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title, badge, author, message }),
-    });
-    const data = (await res.json()) as ApiError;
-    if (!res.ok) {
-      setStatus(data.error || 'Failed to post entry.', 'err');
-      return;
-    }
-    currentPage = 1;
-    await loadEntries();
-    formEl.reset();
-    badgeCustomEl.style.display = 'none';
-    showWriteTab();
-    setStatus('Log entry added.', 'ok');
-  } catch {
-    setStatus('Could not reach log API on port 8085.', 'err');
-  } finally {
-    submitBtn.disabled = false;
-  }
-});
 
 async function checkForUpdates(): Promise<void> {
   if (isCheckingUpdates || document.visibilityState === 'hidden') return;

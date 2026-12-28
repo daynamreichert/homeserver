@@ -6,7 +6,8 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 const root = fileURLToPath(new URL('.', import.meta.url));
 
 export default defineConfig(({ mode }) => {
-  const page = mode === 'log' ? 'log' : 'index';
+  const known: Record<string, string> = { index: 'index', log: 'log', deploy: 'deploy' };
+  const page = known[mode] ?? 'index';
   return {
     root,
     plugins: [viteSingleFile()],
