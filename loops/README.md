@@ -76,7 +76,9 @@ Each run:
 - With no issue in progress: picks the oldest open issue that hasn't been
   completed, creates branch `fix/issue-<n>` in the gitignored worktree
   `loops/.state/issue_fixer_wt`, runs a headless OpenCode session to implement
-  the fix, pushes it, and opens a **draft PR**.
+  the fix and to fill in a PR description from the repo's PR template
+  (`.github/pull_request_template.md`), pushes it, and opens a **draft PR**
+  using that description.
 - With an issue in progress and still open: fetches the draft PR's comments
   (top-level discussion + inline review). Any *new* comments trigger another
   headless OpenCode session to address them and push; old comment IDs are

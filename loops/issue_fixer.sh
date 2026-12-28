@@ -11,7 +11,8 @@
 #
 # Flow per run (state machine in .state/issue_fixer.state.json):
 #   - no current issue  -> pick oldest open issue, create a branch + worktree,
-#     run OpenCode to implement the fix, push, open a DRAFT PR.
+#     run OpenCode to implement the fix, push, fill the PR description from the
+#     .github/pull_request_template.md, open a DRAFT PR.
 #   - current issue is CLOSED -> note it, close the (still-open) draft PR,
 #     clean up the branch/worktree, record it as done, then start the next
 #     open issue. Does not skip ahead while the current one is open.
@@ -72,6 +73,11 @@ STATE_DIR="$ROOT_DIR/loops/.state"
 STATE_FILE="$STATE_DIR/issue_fixer.state.json"
 LOCK_FILE="$STATE_DIR/issue_fixer.lock"
 WORKTREE="$STATE_DIR/issue_fixer_wt"
+# The fix session writes a completed PR body (per .github/pull_request_template.md)
+# to this file, which the script then passes to `gh pr create`. It lives in the
+# gitignored state dir so it never pollutes the branch/worktree.
+PR_BODY_FILE="$STATE_DIR/issue_fixer_pr_body.md"
+PR_TEMPLATE="$ROOT_DIR/.github/pull_request_template.md"
 
 mkdir -p "$STATE_DIR"
 
@@ -341,14 +347,22 @@ $body
 Implement a thorough fix for this issue in the worktree only. Verify your
 changes build/pass where applicable and keep the change scoped to the issue.
 
-When finished, run these steps in order:
+When finished, also write the draft PR's description. Read the PR template at
+$PR_TEMPLATE and fill in every section based on the change you just made
+(Description, Type of change, Checklist, How this has been tested, Additional
+context) so a reviewer has what they need. Save the completed body to this path:
+$PR_BODY_FILE
+That file is outside the git worktree (it won't be committed), so just write it
+with a shell heredoc or the editor — do not git add it.
+
+Then run these steps in order:
 1. git status --short   (confirm only intended files changed)
 2. git add -A
 3. git commit -m "Fix #$issue: $title"
 4. git push -u origin $branch
 
-A draft pull request for branch $branch will be opened automatically. Do not
-create the PR yourself. Do not ask for confirmation.
+A draft pull request for branch $branch (with the body you wrote) will be opened
+automatically. Do not create the PR yourself. Do not ask for confirmation.
 EOF
 }
 
@@ -431,15 +445,27 @@ start_issue() {
     # (Re)open the draft PR if we don't yet have one.
     if [[ -z "$(current_pr)" ]]; then
         local pr
+        # Use the PR body the fix session filled out from the template if it
+        # produced one; otherwise fall back to a small default body.
+        local pr_body="Draft PR to fix issue #$issue. More context: $GITHUB_REPO/issues/$issue
+
+Closes #$issue once merged."
+        if [[ -f "$PR_BODY_FILE" && -s "$PR_BODY_FILE" ]]; then
+            pr_body="$(cat "$PR_BODY_FILE")
+
+---
+
+Closes #$issue once merged."
+            rm -f "$PR_BODY_FILE"
+        fi
+
         # gh prints the new PR's URL on success; parse the number from it.
         # (Some gh versions don't support `--json` on `pr create`, so parse
         # the URL instead of relying on `--json number`.)
         pr="$(gh pr create --repo "$GITHUB_REPO" --draft \
             --base main --head "$branch" \
             --title "Fix #$issue: $title" \
-            --body "Draft PR to fix issue #$issue. More context: $GITHUB_REPO/issues/$issue
-
-Closes #$issue once merged." 2>/dev/null | sed -n 's#.*/pull/\([0-9][0-9]*\).*#\1#p' | head -n 1)" || true
+            --body "$pr_body" 2>/dev/null | sed -n 's#.*/pull/\([0-9][0-9]*\).*#\1#p' | head -n 1)" || true
         if [[ -n "$pr" ]]; then
             set_state --arg pr "$pr" '.pr = ($pr | tonumber)'
             log "Opened draft PR #$pr for issue #$issue"
