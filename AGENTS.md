@@ -99,6 +99,36 @@ scheduled agent.
   key material. Validate branch names with a strict allowlist regex before inserting
   them into any shell command.
 
+### Shipping side-effecting / ops features (deploys, restarts)
+- **Confirm high-stakes design choices up front.** Before building a destructive
+  feature (restarts, checkouts, container recreation) ask what exactly it targets
+  (which service/stack), where the logic runs (host vs container vs over SSH), and
+  what the source of truth is — don't assume.
+- **Let the deploy finish before sending the reply when it restarts its own host.**
+  If the target recreates the very process serving the request (e.g. `log-api`
+  recreates itself), reply `202` immediately, run the work in a background thread,
+  and persist a small state file so the frontend can verify after the blip instead
+  of expecting a synchronous completion token.
+- **Order side effects so the request-runner dies last.** When recreating several
+  containers, recreate dependencies first and the one running the deploy last — so
+  a mid-command kill can't interrupt work that must complete first.
+- **Never string-interpolate untrusted input into shell commands** (especially ones
+  shipped over SSH/git). Validate against a strict allowlist regex, then pass the
+  value through `shlex.quote`; fail closed (return an error) rather than attempting
+  a best-effort escape.
+
+### Commit & tooling hygiene
+- **Stage intentionally, never `git add -A`.** Review `git status` / `git diff --stat`
+  first and add only the feature files; leave unrelated pre-existing edits for the
+  user. When one file necessarily carries unrelated changes (e.g. `server.py` had
+  earlier log/migration edits), say so explicitly in the handoff and commit message.
+- **Verify tooling at runtime.** A documented tool path can be absent in a given
+  environment (here `/tmp/opencode/node/bin/npm` didn't exist until the host shell
+  was used) — check command availability before relying on it.
+- **Keep a type-check gate first in the build.** Running `tsc --noEmit` before
+  bundling surfaces "declared but never used" and type errors that a bundler
+  (esbuild) silently passes; a build that "succeeds" can still be broken.
+
 --- 
 
 **Self-Deprecation Policy**
