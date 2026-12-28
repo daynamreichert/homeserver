@@ -52,17 +52,73 @@ INITIAL_ENTRIES = [
 _LOCK = threading.Lock()
 
 
-def _is_local_ip(raw_ip: str) -> bool:
-    """Return True if raw_ip belongs to loopback, link-local, or RFC1918/ULA space."""
+def _parse_ip_address(raw_ip: str):
+    """Parse raw_ip into an ipaddress object, normalizing IPv4-mapped IPv6."""
     if not raw_ip:
-        return False
+        return None
+    value = str(raw_ip).strip()
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
     try:
-        addr = ipaddress.ip_address(raw_ip.strip())
+        addr = ipaddress.ip_address(value)
     except ValueError:
-        return False
+        return None
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
+    return addr
+
+
+def _is_local_address(addr) -> bool:
+    """Return True if parsed addr belongs to loopback, link-local, or RFC1918/ULA space."""
+    if addr is None:
+        return False
     return addr.is_private or addr.is_loopback or addr.is_link_local
+
+
+def _is_local_ip(raw_ip: str) -> bool:
+    """Return True if raw_ip belongs to loopback, link-local, or RFC1918/ULA space."""
+    return _is_local_address(_parse_ip_address(raw_ip))
+
+
+def _load_trusted_proxy_networks() -> list:
+    """Parse TRUSTED_PROXY_IPS as a comma-separated list of IPs/CIDRs.
+
+    Forwarded headers are only trusted when the immediate peer matches one of
+    these entries. Invalid entries are ignored (fail closed).
+    """
+    raw = os.environ.get("TRUSTED_PROXY_IPS", "")
+    networks = []
+    for token in raw.replace("\n", ",").split(","):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            continue
+    return networks
+
+
+def _address_in_networks(addr, networks: list) -> bool:
+    """Return True if parsed addr is contained in any parsed network."""
+    if addr is None:
+        return False
+    for network in networks:
+        if addr.version != network.version:
+            continue
+        if addr in network:
+            return True
+    return False
+
+
+def _is_trusted_proxy(raw_ip: str, networks: list | None = None) -> bool:
+    """Return True if raw_ip is explicitly listed in TRUSTED_PROXY_IPS."""
+    addr = _parse_ip_address(raw_ip)
+    if addr is None:
+        return False
+    if networks is None:
+        networks = _load_trusted_proxy_networks()
+    return _address_in_networks(addr, networks)
 
 
 def _load_entries() -> list[dict]:
@@ -358,15 +414,68 @@ class LogRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _get_forwarded_client_addresses(self, trusted_networks: list) -> tuple[list, bool]:
+        """Resolve client addresses supplied by a trusted proxy.
+
+        Returns (addresses, valid). For X-Forwarded-For chains, walk from the
+        right (the hop appended by our immediate proxy) toward the left,
+        skipping trusted proxies, so attacker-supplied leftmost values cannot
+        spoof a local client IP.
+        """
+        addresses = []
+
+        real_ip_header = self.headers.get("X-Real-IP")
+        if real_ip_header is not None:
+            value = real_ip_header.strip()
+            if not value or "," in value:
+                return [], False
+            addr = _parse_ip_address(value)
+            if addr is None:
+                return [], False
+            addresses.append(addr)
+
+        xff_get_all = getattr(self.headers, "get_all", None)
+        if callable(xff_get_all):
+            xff_values = xff_get_all("X-Forwarded-For") or []
+        else:
+            single_xff = self.headers.get("X-Forwarded-For")
+            xff_values = [single_xff] if single_xff else []
+        if xff_values:
+            parts = [part.strip() for value in xff_values for part in value.split(",")]
+            if not parts or any(not part for part in parts):
+                return [], False
+            chain = []
+            for part in parts:
+                addr = _parse_ip_address(part)
+                if addr is None:
+                    return [], False
+                chain.append(addr)
+            client_addr = None
+            for addr in reversed(chain):
+                if not _address_in_networks(addr, trusted_networks):
+                    client_addr = addr
+                    break
+            if client_addr is None:
+                return [], False
+            addresses.append(client_addr)
+
+        if not addresses:
+            return [], False
+        return addresses, True
+
     def _check_local_access(self) -> bool:
-        peer_ip = self.client_address[0] if self.client_address else ""
-        if not _is_local_ip(peer_ip):
+        peer_raw = self.client_address[0] if self.client_address else ""
+        peer_addr = _parse_ip_address(peer_raw)
+        if not _is_local_address(peer_addr):
             self._send_json(403, {"error": "Access restricted to local network."})
             return False
-        forwarded = self.headers.get("X-Real-IP") or self.headers.get("X-Forwarded-For", "").split(",")[0]
-        if forwarded and not _is_local_ip(forwarded):
-            self._send_json(403, {"error": "Access restricted to local network."})
-            return False
+
+        trusted_networks = _load_trusted_proxy_networks()
+        if _address_in_networks(peer_addr, trusted_networks):
+            forwarded_addresses, valid = self._get_forwarded_client_addresses(trusted_networks)
+            if not valid or any(not _is_local_address(addr) for addr in forwarded_addresses):
+                self._send_json(403, {"error": "Access restricted to local network."})
+                return False
         return True
 
     def _parse_body(self) -> dict | None:

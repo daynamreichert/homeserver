@@ -27,6 +27,11 @@ services:
       - ./web/dist/index.html:/data/nginx/default_www/index.html
       - ./web/dist/log.html:/data/nginx/default_www/log.html
 
+    networks:
+      default: {}
+      log-api:
+        ipv4_address: 172.30.0.2
+
   log-api:
     image: 'python:3.12-alpine'
     restart: always
@@ -34,11 +39,21 @@ services:
       - '8085:8085'
     environment:
       TZ: "America/New_York"
+      # Only the NPM container (app) may set client-IP forwarding headers.
+      TRUSTED_PROXY_IPS: "${TRUSTED_PROXY_IPS:-172.30.0.2/32}"
     volumes:
       - ./log-api:/app
       - ./web/dist/log.html:/app/log.html
     command: ["python3", "/app/server.py"]
+    networks:
+      - log-api
 
 networks:
+  default:
+  log-api:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
   proxy-net:
     external: true
