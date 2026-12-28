@@ -31,6 +31,9 @@ Example crontab entries:
 
 # Every 5 minutes, work the next GitHub issue via a draft PR
 */5 * * * * /home/dayna/Documents/homeserver/loops/issue_fixer.sh >> /tmp/issue_fixer.log 2>&1
+
+# Every 5 minutes, review new GitHub pull requests once
+*/5 * * * * /home/dayna/Documents/homeserver/loops/pr_reviewer.sh >> /tmp/pr_reviewer.log 2>&1
 ```
 
 Use absolute paths in crontab entries; cron does not inherit your shell environment.
@@ -85,3 +88,30 @@ All git work happens in the dedicated worktree so the loop never touches your
 checked-out branch or uncommitted changes. Requires `gh` authenticated and
 `jq`. Optional env: `GITHUB_REPO`, `BRANCH_PREFIX`, `OPENCODE_MODEL`,
 `OPENCODE_TIMEOUT`, `NTFY_URL`/`NOTIFY_TOPIC`.
+
+## PR reviewer loop
+
+`loops/pr_reviewer.sh` reviews open pull requests exactly once per PR. It does
+not fix them — it only leaves review comments.
+
+Each run:
+
+- Lists open PRs (`gh pr list --state open`). Draft PRs are skipped by default
+  (`INCLUDE_DRAFTS=1` to include them), and PRs authored by the authenticated
+  `gh` user are skipped by default (`REVIEW_SELF=1` to include them).
+- Skips any PR already recorded in `loops/.state/pr_reviewer.state.json`'s
+  `reviewed` list, so each PR is reviewed once.
+- Pointing a shared worktree (`loops/.state/pr_reviewer_wt`) at the PR head
+  branch, runs a headless OpenCode session that diffs the PR and reviews it.
+- The session is instructed to post `gh pr review --comment` with only concrete
+  problems that would cause bugs or issues — logic errors, security holes,
+  crashes, race conditions, data loss, broken error handling, regressions. It
+  does NOT critique style, formatting, naming, or performance, and gives no
+  compliments. If nothing is bug-causing, it posts nothing.
+- On a successful review session the PR is marked reviewed; a timed-out/failed
+  session leaves the PR unreviewed so a later run retries it.
+
+State lives in `pr_reviewer.state.json` (`reviewed`). Requires `gh`
+authenticated, `jq`, and `git`. Optional env: `GITHUB_REPO`, `INCLUDE_DRAFTS`,
+`REVIEW_SELF`, `OPENCODE_MODEL`, `OPENCODE_TIMEOUT`, `NTFY_URL`/
+`NOTIFY_TOPIC`.

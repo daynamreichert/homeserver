@@ -15,6 +15,7 @@ loops/
 ├── .env.example          # Template for .env
 ├── example_loop.sh       # Starter template; not installed in cron
 ├── issue_fixer.sh        # Autonomously fixes GitHub issues via draft PRs
+├── pr_reviewer.sh        # Reviews each open GitHub PR exactly once
 ├── ntfy_prompts.sh       # Polls ntfy and runs headless OpenCode sessions
 ├── wifi_check.sh         # Restarts Wi-Fi when connectivity is down
 ├── .state/               # Runtime state and lock files (gitignored)
@@ -24,6 +25,9 @@ loops/
 │   ├── issue_fixer.state.json     # Issue-fixer state machine (gitignored)
 │   ├── issue_fixer.lock
 │   ├── issue_fixer_wt/            # Dedicated git worktree (gitignored)
+│   ├── pr_reviewer.state.json     # Reviewed PR numbers (gitignored)
+│   ├── pr_reviewer.lock
+│   ├── pr_reviewer_wt/            # Dedicated review worktree (gitignored)
 │   └── wifi_check.lock
 └── AGENT.md              # This file
 ```
@@ -43,6 +47,7 @@ loops/
 * * * * * /home/dayna/Documents/homeserver/loops/ntfy_prompts.sh >> /tmp/ntfy_prompts.log 2>&1
 */5 * * * * /home/dayna/Documents/homeserver/loops/wifi_check.sh >> /tmp/wifi_check.log 2>&1
 */5 * * * * /home/dayna/Documents/homeserver/loops/issue_fixer.sh >> /tmp/issue_fixer.log 2>&1
+# pr_reviewer.sh is documented in loops/README.md but not installed in cron yet
 ```
 
 Check with `crontab -l`. When adding or editing a loop, update the crontab entry
@@ -121,12 +126,32 @@ only if the user asked for it to be installed; otherwise document the line in
   inside the 5-minute tick means a later tick simply exits via the lock, like
   the ntfy loop's long sessions.
 
+### `pr_reviewer.sh`
+
+- Runs every 5 minutes (documented in `loops/README.md`, not yet in cron).
+- Lists open PRs with `gh pr list --state open`; skips draft PRs by default
+  (`INCLUDE_DRAFTS=1`) and skips PRs authored by the current `gh` user by
+  default (`REVIEW_SELF=1` to include them).
+- Each PR is reviewed exactly once: reviewed PR numbers are kept in
+  `pr_reviewer.state.json` (`reviewed`), and a PR seen there is never re-reviewed.
+- For each new PR, points the shared worktree `loops/.state/pr_reviewer_wt` at
+  the PR head branch and runs a headless OpenCode session that diffs the PR and
+  reviews it in place (no file changes, no commits).
+- The session posts `gh pr review --comment` with ONLY concrete bug-causing
+  issues (logic errors, security holes, crashes, races, data loss, broken error
+  handling, regressions). Style/formatting/performance nits and compliments are
+  explicitly forbidden; it posts nothing when nothing is bug-causing.
+- A timed-out/failed session leaves the PR unreviewed so a later run retries it;
+  on success the PR is marked reviewed. Uses the `flock` lock + `.env` sourcing
+  conventions. Requires `gh` authenticated and `jq`.
+
 ## Local Checks
 
 ```bash
 bash -n loops/wifi_check.sh
 bash -n loops/ntfy_prompts.sh
 bash -n loops/issue_fixer.sh
+bash -n loops/pr_reviewer.sh
 shellcheck loops/*.sh            # if installed
 jq . loops/.state/ntfy_prompts.prompts.json
 crontab -l
