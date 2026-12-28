@@ -96,11 +96,37 @@ only if the user asked for it to be installed; otherwise document the line in
 - `.env` currently holds ntfy basic-auth credentials; do not print or commit
   them.
 
+### `issue_fixer.sh`
+
+- Runs every 5 minutes. Works on one GitHub issue at a time and does NOT start
+  the next issue until the current one is closed.
+- Picks the oldest open issue (not already in `.done`), creates a dedicated
+  branch + worktree, runs a headless OpenCode session to implement the fix,
+  pushes it, and opens a DRAFT PR.
+- On later runs, polls the draft PR's top-level and inline-review comments. New
+  comments => another headless OpenCode session addresses them and pushes;
+  `known_comments` in the state file prevents re-processing old ones.
+- When `gh` shows the issue closed, it closes any still-open draft PR, deletes
+  the branch/worktree, records the issue as done, and picks up the next issue.
+- Does all git work in the gitignored worktree `loops/.state/issue_fixer_wt` so
+  it never disturbs the checked-out branch or the user's uncommitted changes.
+- State machine lives in `issue_fixer.state.json`: `current_issue`, `branch`,
+  `pr`, `known_comments`, `done`.
+- Optional env: `GITHUB_REPO`, `BRANCH_PREFIX` (fix/issue-), `OPENCODE_BIN`,
+  `OPENCODE_MODEL`, `OPENCODE_TIMEOUT` (1800), `NTFY_URL`/`NOTIFY_TOPIC`
+  (notifications on failures and stalls).
+- Uses the same `flock` lock + `.env` sourcing conventions as the other loops;
+  `bash -n loops/issue_fixer.sh` and the `jq` state ops are the local checks.
+- Requires `gh` authenticated (see `gh auth status`) and `jq`. A long fix session
+  inside the 5-minute tick means a later tick simply exits via the lock, like
+  the ntfy loop's long sessions.
+
 ## Local Checks
 
 ```bash
 bash -n loops/wifi_check.sh
 bash -n loops/ntfy_prompts.sh
+bash -n loops/issue_fixer.sh
 shellcheck loops/*.sh            # if installed
 jq . loops/.state/ntfy_prompts.prompts.json
 crontab -l
@@ -117,32 +143,3 @@ crontab -l
 - `ntfy_prompts.sh` launches long-running (`OPENCODE_TIMEOUT`, 30 min default)
   sessions inside the cron invocation; the per-minute lock causes later ticks
   to exit while a session is still running.
-- `issue_fixer.sh` does all git work in the gitignored worktree
-  `loops/.state/issue_fixer_wt` so it never disturbs the checked-out branch or
-  the user's uncommitted changes. It never moves to a new issue until the
-  current one is closed.
-
-### `issue_fixer.sh`
-
-- Runs every 5 minutes. Works on one GitHub issue at a time and does NOT start
-  the next issue until the current one is closed.
-- Picks the oldest open issue (not already in `.done`), creates a dedicated
-  branch + worktree, runs a headless OpenCode session to implement the fix,
-  pushes it, and opens a DRAFT PR.
-- On later runs, polls the draft PR's top-level and inline-review comments. New
-  comments => another headless OpenCode session addresses them and pushes;
-  `known_comments` in the state file prevents re-processing old ones.
-- When `gh` shows the issue closed, it closes any still-open draft PR, deletes
-  the branch/worktree, records the issue as done, and picks up the next issue.
-- State machine lives in `issue_fixer.state.json`: `current_issue`, `branch`,
-  `pr`, `known_comments`, `done`.
-- Optional env: `GITHUB_REPO`, `BRANCH_PREFIX` (fix/issue-), `OPENCODE_BIN`,
-  `OPENCODE_MODEL`, `OPENCODE_TIMEOUT` (1800), `NTFY_URL`/`NOTIFY_TOPIC`
-  (notifications on failures and stalls).
-- Uses the same `flock` lock + `.env` sourcing conventions as the other loops;
-  `bash -n loops/issue_fixer.sh` and the `jq` state ops are the local checks.
-- Requires `gh` authenticated (see `gh auth status`) and `jq`. A long fix session
-  inside the 5-minute tick means a later tick simply exits via the lock, like
-  the ntfy loop's long sessions.
-
-## Local Checks
