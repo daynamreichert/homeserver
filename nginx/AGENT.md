@@ -60,6 +60,7 @@ Sibling directory `../elasticsearch/` contains the Elasticsearch compose file an
     - `ELASTICSEARCH_URL=http://elasticsearch:9200`
     - `ELASTICSEARCH_LOGS_INDEX=homelab-logs`
     - `ELASTICSEARCH_META_INDEX=homelab-log-meta`
+    - `LOG_WRITE_TOKEN` (optional, default unset): when set, all write verbs (`POST`/`DELETE`, including log creation, uploads, deletes, preview, and deploy) require a matching `X-Api-Key` header in addition to the local-network check. When unset or empty, no API key is required.
     - Deploy overrides (also have sane defaults in `server.py`): `DEPLOY_SSH_KEY=/app/deploy_key`, `DEPLOY_KNOWN_HOSTS=/app/known_hosts`, `DEPLOY_SSH_USER=dayna`, `DEPLOY_HOST=host.docker.internal`, `DEPLOY_REPO_DIR=/home/dayna/Documents/homeserver`
   - On internal `log-api` (dedicated bridge shared with `app`, so NPM is the only reachable trusted proxy peer) and external `proxy-net` (to reach Elasticsearch) networks
 - **`elasticsearch`** (from `../elasticsearch/docker-compose.yml`): `docker.elastic.co/elasticsearch/elasticsearch:8.17.0`
@@ -115,7 +116,7 @@ The build writes `web/dist/index.html`, `web/dist/log.html` and `web/dist/deploy
 
 ## Log API (`log-api/server.py`)
 
-Pure Python 3 stdlib server (`ThreadingHTTPServer`) exposing port `8085`. Access is restricted to private/loopback/link-local client and forwarded IPs, and forwarded headers are only honored when the immediate peer is in `TRUSTED_PROXY_IPS`. Uses a process-wide `threading.Lock` around storage operations.
+Pure Python 3 stdlib server (`ThreadingHTTPServer`) exposing port `8085`. Access is restricted to private/loopback/link-local client and forwarded IPs, and forwarded headers are only honored when the immediate peer is in `TRUSTED_PROXY_IPS`. When `LOG_WRITE_TOKEN` is set, write requests (`POST`/`DELETE`) also require a matching `X-Api-Key` header (constant-time comparison); reads remain unauthenticated beyond the local-network check. Uses a process-wide `threading.Lock` around storage operations.
 
 ### Storage / Elasticsearch
 
@@ -176,13 +177,19 @@ curl -fsS 'http://localhost:8085/api/logs?page=1&page_size=2'
 curl -fsS 'http://localhost:8085/api/logs?page=1&page_size=2&q=loop'
 curl -fsS 'http://localhost:8085/api/version'
 
+# Write requests require X-Api-Key when LOG_WRITE_TOKEN is configured.
+curl -fsS -X POST -H 'X-Api-Key: <LOG_WRITE_TOKEN>' \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Test","message":"Hello","badge":"Test"}' \
+  'http://localhost:8085/api/logs'
+
 # Elasticsearch checks (port 9200 published by sibling compose)
 curl -fsS 'http://localhost:9200/_cat/indices?v'
 curl -fsS 'http://localhost:9200/homelab-logs/_count?pretty'
 
 # Deploy page
 curl -fsS 'http://localhost:8085/api/branches'
-curl -fsS -X POST -H 'Content-Type: application/json' \
+curl -fsS -X POST -H 'X-Api-Key: <LOG_WRITE_TOKEN>' -H 'Content-Type: application/json' \
   -d '{"branch":"main"}' 'http://localhost:8085/api/deploy'
 ```
 

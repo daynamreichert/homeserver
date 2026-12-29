@@ -45,6 +45,8 @@ services:
       ELASTICSEARCH_URL: "http://elasticsearch:9200"
       ELASTICSEARCH_LOGS_INDEX: "homelab-logs"
       ELASTICSEARCH_META_INDEX: "homelab-log-meta"
+      # Optional shared secret required in X-Api-Key for write requests (POST/DELETE).
+      LOG_WRITE_TOKEN: "${LOG_WRITE_TOKEN:-}"
       # Deploy integration — reach the host over SSH to run git + docker compose.
       DEPLOY_SSH_KEY: "/app/deploy_key"
       DEPLOY_KNOWN_HOSTS: "/app/known_hosts"

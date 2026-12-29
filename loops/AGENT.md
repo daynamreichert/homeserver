@@ -96,7 +96,9 @@ only if the user asked for it to be installed; otherwise document the line in
 - State is updated atomically via temp files; keep `ntfy_prompts.prompts.json`
   valid JSON if editing/debugging.
 - Optional env: `NTFY_URL`, `NTFY_TOPIC`, `NOTIFY_TOPIC`, `NTFY_TOKEN` or
-  `NTFY_USER`/`NTFY_PASS`, `LOG_API_URL`, `OPENCODE_BIN`, `OPENCODE_MODEL`,
+  `NTFY_USER`/`NTFY_PASS`, `LOG_API_URL`, `LOG_WRITE_TOKEN`
+  (optional `X-Api-Key` for log API writes), `OPENCODE_BIN`,
+  `OPENCODE_MODEL`,
   `OPENCODE_TIMEOUT` (1800), `FIRST_RUN_SINCE`, `PROMPT_ID_PREFIX` (P).
 - `.env` currently holds ntfy basic-auth credentials; do not print or commit
   them.
