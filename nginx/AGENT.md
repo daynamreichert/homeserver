@@ -155,6 +155,8 @@ Elasticsearch is the primary store; JSON files are legacy migration input only.
   - Lightweight token `"<count>:<latest_created_epoch>"` derived from ES aggregation.
 - `GET /api/categories`
   - Returns `{categories}` including badges observed in the logs index.
+- `GET /health`
+  - Returns `200 {"status":"ok","elasticsearch":"ok"}` only when Elasticsearch responds to a cheap root request, otherwise `503 {"status":"unavailable","elasticsearch":"unreachable"}`.
 - `GET /api/branches`
   - Runs `git fetch origin --prune` on the host over SSH, then returns `{configured, branches, current_branch, current_sha}`. `current_branch`/`current_sha` are read from the deploy worktree's state (`.deploy/branch`, `.deploy/sha`) — i.e. what's actually live — not the development tree's current branch. Returns `configured:false` when no SSH key is present (and `503`-style guidance via the UI instead of failing hard).
 - `POST /api/deploy` JSON `{branch}`
@@ -172,7 +174,11 @@ Elasticsearch is the primary store; JSON files are legacy migration input only.
 # Python syntax
 python3 -m py_compile log-api/server.py
 
+# The server installs SIGTERM/SIGINT handlers that stop accepting requests,
+# wait for in-flight handlers to finish, and close the listening socket.
+
 # API smoke tests (nginx-log-api-1 publishes 8085)
+curl -fsS 'http://localhost:8085/health'
 curl -fsS 'http://localhost:8085/api/logs?page=1&page_size=2'
 curl -fsS 'http://localhost:8085/api/logs?page=1&page_size=2&q=loop'
 curl -fsS 'http://localhost:8085/api/version'

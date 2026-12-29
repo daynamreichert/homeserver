@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import threading
 import time
@@ -345,6 +346,7 @@ def _es_request(
     ignore_statuses: tuple[int, ...] = (),
     raw_body: bytes | None = None,
     content_type: str = "application/json",
+    timeout: float = 15,
 ) -> tuple[int, dict]:
     """Perform an Elasticsearch HTTP request and return (status, parsed JSON)."""
     data = raw_body
@@ -354,7 +356,7 @@ def _es_request(
     if data is not None:
         req.add_header("Content-Type", content_type)
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             parsed = json.loads(raw.decode("utf-8")) if raw else {}
             return resp.status, parsed
@@ -371,6 +373,15 @@ def _es_request(
         ) from exc
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         raise ElasticsearchError(f"Elasticsearch {method} {path} failed: {exc}") from exc
+
+
+def _es_ping(timeout: float = 5) -> bool:
+    """Return True when Elasticsearch responds to a cheap root request."""
+    try:
+        _es_request("GET", "/", timeout=timeout)
+    except ElasticsearchError:
+        return False
+    return True
 
 
 def _es_ensure_index(index: str, body: dict) -> None:
@@ -1289,6 +1300,12 @@ class LogRequestHandler(BaseHTTPRequestHandler):
         if not self._check_local_access():
             return
         path = urllib.parse.urlparse(self.path).path
+        if path == "/health":
+            if _es_ping():
+                self._send_json(200, {"status": "ok", "elasticsearch": "ok"})
+            else:
+                self._send_json(503, {"status": "unavailable", "elasticsearch": "unreachable"})
+            return
         if path == "/api/version":
             try:
                 version = _get_logs_version()
@@ -1491,12 +1508,16 @@ class LogRequestHandler(BaseHTTPRequestHandler):
                 md_tmp = md_path + ".tmp"
                 with open(md_tmp, "w", encoding="utf-8") as fh:
                     fh.write(md_text)
+                    fh.flush()
+                    os.fsync(fh.fileno())
                 os.replace(md_tmp, md_path)
 
                 html_path = os.path.join(UPLOAD_DIR, html_filename)
                 html_tmp = html_path + ".tmp"
                 with open(html_tmp, "w", encoding="utf-8") as fh:
                     fh.write(html_document)
+                    fh.flush()
+                    os.fsync(fh.fileno())
                 os.replace(html_tmp, html_path)
 
                 _insert_entry(entry)
@@ -1647,6 +1668,31 @@ class LogRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, payload)
 
 
+class LogHTTPServer(ThreadingHTTPServer):
+    """HTTP server that waits for in-flight request threads on shutdown."""
+
+    daemon_threads = False
+    block_on_close = True
+
+
+def _install_signal_handlers(server: LogHTTPServer) -> None:
+    """Install SIGTERM/SIGINT handlers that stop the server cleanly."""
+    shutting_down = threading.Event()
+
+    def _handle_signal(signum, _frame) -> None:
+        if shutting_down.is_set():
+            return
+        shutting_down.set()
+        name = signal.Signals(signum).name
+        print(f"received {name}, shutting down", flush=True)
+        # shutdown() waits for serve_forever() to exit, so it cannot run on the
+        # signal handler's thread (the same thread running serve_forever()).
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+
 def main() -> None:
     """Initialize Elasticsearch storage and start the HTTP server."""
     for attempt in range(60):
@@ -1658,9 +1704,14 @@ def main() -> None:
                 raise
             print(f"waiting for Elasticsearch: {exc}", flush=True)
             time.sleep(2)
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), LogRequestHandler)
+    server = LogHTTPServer(("0.0.0.0", PORT), LogRequestHandler)
+    _install_signal_handlers(server)
     print(f"log-api listening on 0.0.0.0:{PORT}", flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        print("log-api stopped", flush=True)
 
 
 if __name__ == "__main__":
