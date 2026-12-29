@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Lightweight HTTP API and static renderer for homelab log.html."""
 
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from email.parser import BytesParser
 from email.policy import default as email_policy
@@ -34,6 +35,11 @@ PORT = int(os.environ.get("PORT", "8085"))
 MAX_ENTRIES = 10000
 DEFAULT_PAGE_SIZE = 10
 MAX_PAGE_SIZE = 100
+# Maximum Elasticsearch ``from`` offset. Deeper pages use keyset
+# pagination via ``search_after`` so Elasticsearch does not have to sort and
+# discard thousands of hits for every request.
+MAX_FROM_RESULTS = int(os.environ.get("LOG_MAX_FROM_RESULTS", "1000"))
+MAX_FROM_RESULTS = max(0, MAX_FROM_RESULTS)
 MAX_BODY_BYTES = 131072
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024
 MAX_MESSAGE_CHARS = 20000
@@ -65,6 +71,11 @@ _CACHE_LOCK = threading.Lock()
 _CACHE_GENERATION = 0
 _VERSION_CACHE: dict = {"value": None, "expires": 0.0}
 _CATEGORIES_CACHE: dict = {"value": None, "expires": 0.0}
+# Small LRU of keyset anchors keyed by read generation, query, page size, and
+# offset. Sequential paging (UI next/prev, CSV export) reuses the previous
+# page's last sort values instead of walking from the capped ``from`` offset.
+_ANCHOR_CACHE: "OrderedDict[tuple, list]" = OrderedDict()
+_ANCHOR_CACHE_MAX = 256
 
 
 def _invalidate_caches() -> None:
@@ -76,6 +87,7 @@ def _invalidate_caches() -> None:
         _VERSION_CACHE["expires"] = 0.0
         _CATEGORIES_CACHE["value"] = None
         _CATEGORIES_CACHE["expires"] = 0.0
+        _ANCHOR_CACHE.clear()
 
 INITIAL_ENTRIES = [
     {
@@ -660,6 +672,68 @@ def _build_log_search_query(
     return {"bool": bool_query}
 
 
+_LOG_SEARCH_SORT = [{"created": {"order": "desc"}}, {"id": {"order": "desc"}}]
+_LOG_SEARCH_AGGS = {
+    "total_all": {
+        "global": {},
+        "aggs": {"count": {"value_count": {"field": "id"}}},
+    }
+}
+
+
+def _anchor_cache_key(query: dict, page_size: int, offset: int) -> tuple:
+    """Build a cache key for a keyset anchor at an exact page offset."""
+    with _CACHE_LOCK:
+        generation = _CACHE_GENERATION
+    query_token = json.dumps(query, sort_keys=True, separators=(",", ":"))
+    return (generation, query_token, page_size, offset)
+
+
+def _get_cached_anchor(query: dict, page_size: int, offset: int) -> list | None:
+    """Return the cached search_after anchor for offset, if still valid."""
+    key = _anchor_cache_key(query, page_size, offset)
+    with _CACHE_LOCK:
+        anchor = _ANCHOR_CACHE.get(key)
+        if anchor is None:
+            return None
+        _ANCHOR_CACHE.move_to_end(key)
+        return list(anchor)
+
+
+def _cache_anchor(query: dict, page_size: int, offset: int, anchor: list | None) -> None:
+    """Remember the sort anchor that starts the page at offset."""
+    if not isinstance(anchor, list) or not anchor:
+        return
+    key = _anchor_cache_key(query, page_size, offset)
+    with _CACHE_LOCK:
+        _ANCHOR_CACHE[key] = list(anchor)
+        _ANCHOR_CACHE.move_to_end(key)
+        while len(_ANCHOR_CACHE) > _ANCHOR_CACHE_MAX:
+            _ANCHOR_CACHE.popitem(last=False)
+
+
+def _hit_sort_values(hit: dict) -> list | None:
+    """Return a hit's sort values (or a source-based fallback for test doubles)."""
+    sort_values = hit.get("sort")
+    if isinstance(sort_values, list) and sort_values:
+        return list(sort_values)
+    source = hit.get("_source") or {}
+    if source.get("created") is not None or source.get("id") is not None:
+        return [source.get("created"), source.get("id") or hit.get("_id")]
+    return None
+
+
+def _search_total(data: dict) -> int:
+    """Extract the filtered hit total from an Elasticsearch search response."""
+    total = data.get("hits", {}).get("total", {})
+    if isinstance(total, dict):
+        return int(total.get("value", 0))
+    try:
+        return int(total)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _search_entries_page(
     page: int,
     page_size: int,
@@ -670,41 +744,116 @@ def _search_entries_page(
     search: str = "",
     prompt_id: str = "",
 ) -> tuple[list[dict], dict]:
-    """Run a filtered, paginated Elasticsearch search and return entries plus metadata."""
+    """Run a filtered paginated search using capped ``from`` plus ``search_after``."""
     query = _build_log_search_query(includes, excludes, date_from, date_to, search, prompt_id)
+    requested_page = max(int(page), 1)
+    page_size = max(int(page_size), 1)
+    offset_limit = MAX_FROM_RESULTS
+    meta_data: dict | None = None
 
-    def run_search(page_number: int) -> dict:
-        _, data = _es_request(
-            "POST",
-            f"/{ES_LOGS_INDEX}/_search",
-            {
-                "from": max(page_number - 1, 0) * page_size,
-                "size": page_size,
-                "track_total_hits": True,
-                "query": query,
-                "sort": [{"created": {"order": "desc"}}],
-                "aggs": {
-                    "total_all": {
-                        "global": {},
-                        "aggs": {"count": {"value_count": {"field": "id"}}},
-                    }
-                },
-            },
-        )
+    def run_search(offset: int = 0, anchor: list | None = None,
+                   include_meta: bool = False) -> dict:
+        nonlocal meta_data
+        body: dict = {
+            "size": page_size,
+            "query": query,
+            "sort": _LOG_SEARCH_SORT,
+        }
+        if anchor is not None:
+            body["search_after"] = anchor
+        else:
+            body["from"] = offset
+        if include_meta:
+            body["track_total_hits"] = True
+            body["aggs"] = _LOG_SEARCH_AGGS
+        _, data = _es_request("POST", f"/{ES_LOGS_INDEX}/_search", body)
+        if include_meta:
+            meta_data = data
         return data
 
-    data = run_search(page)
-    total = int(data.get("hits", {}).get("total", {}).get("value", 0))
-    total_pages = (total + page_size - 1) // page_size
-    if total_pages == 0:
-        clamped_page = 1
+    def remember_page(offset: int, data: dict, used_anchor: list | None = None) -> None:
+        if used_anchor is not None:
+            _cache_anchor(query, page_size, offset, used_anchor)
+        hits = data.get("hits", {}).get("hits", [])
+        if hits:
+            _cache_anchor(query, page_size, offset + page_size, _hit_sort_values(hits[-1]))
+
+    def empty_data() -> dict:
+        return {"hits": {"hits": []}}
+
+    def walk_pages(current_page: int, current_data: dict, target_page: int) -> dict:
+        """Advance via search_after from current_page to target_page."""
+        while current_page < target_page:
+            hits = current_data.get("hits", {}).get("hits", [])
+            if not hits:
+                return empty_data()
+            anchor = _hit_sort_values(hits[-1])
+            if anchor is None:
+                return empty_data()
+            current_page += 1
+            offset = (current_page - 1) * page_size
+            current_data = run_search(anchor=anchor)
+            remember_page(offset, current_data, anchor)
+        return current_data
+
+    def fetch_page(page_number: int, include_meta: bool) -> dict:
+        """Load one exact page directly (<= cap) or via cached/keyset anchors."""
+        offset = (page_number - 1) * page_size
+        if offset > offset_limit:
+            cached = _get_cached_anchor(query, page_size, offset)
+            if cached is not None:
+                data = run_search(anchor=cached, include_meta=include_meta)
+                remember_page(offset, data, cached)
+                return data
+
+        if offset <= offset_limit:
+            data = run_search(offset=offset, include_meta=include_meta)
+            remember_page(offset, data)
+            return data
+
+        # Deep page with no cached token: start at the deepest offset reachable
+        # with ``from`` and advance with search_after.
+        max_direct_page = (offset_limit // page_size) + 1
+        start_page = min(page_number, max_direct_page)
+        start_offset = (start_page - 1) * page_size
+        start_data = run_search(offset=start_offset, include_meta=include_meta)
+        remember_page(start_offset, start_data)
+        return walk_pages(start_page, start_data, page_number)
+
+    requested_offset = (requested_page - 1) * page_size
+    cached_requested = (
+        _get_cached_anchor(query, page_size, requested_offset)
+        if requested_offset > offset_limit else None
+    )
+    if requested_offset <= offset_limit or cached_requested is not None:
+        data = fetch_page(requested_page, include_meta=True)
+        total = _search_total(meta_data or data)
+        total_pages = (total + page_size - 1) // page_size
+        clamped_page = 1 if total_pages == 0 else min(requested_page, total_pages)
+        if clamped_page != requested_page:
+            data = empty_data() if total_pages == 0 else fetch_page(clamped_page, include_meta=False)
     else:
-        clamped_page = min(max(page, 1), total_pages)
-    if clamped_page != page:
-        data = run_search(clamped_page)
+        # Deep uncached page: fetch the capped direct page first to learn the
+        # total and clamp before walking, avoiding wasted keyset steps.
+        max_direct_page = (offset_limit // page_size) + 1
+        start_page = min(requested_page, max_direct_page)
+        start_offset = (start_page - 1) * page_size
+        start_data = run_search(offset=start_offset, include_meta=True)
+        remember_page(start_offset, start_data)
+        total = _search_total(meta_data or start_data)
+        total_pages = (total + page_size - 1) // page_size
+        clamped_page = 1 if total_pages == 0 else min(requested_page, total_pages)
+        if clamped_page == start_page:
+            data = start_data
+        elif total_pages == 0:
+            data = empty_data()
+        elif clamped_page < start_page:
+            data = fetch_page(clamped_page, include_meta=False)
+        else:
+            data = walk_pages(start_page, start_data, clamped_page)
 
     total_all = int(
-        data.get("aggregations", {}).get("total_all", {}).get("count", {}).get("value", 0)
+        (meta_data or {}).get("aggregations", {}).get("total_all", {}).get("count", {}).get("value", 0)
     )
     pagination = {
         "page": clamped_page,
