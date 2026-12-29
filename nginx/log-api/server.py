@@ -52,8 +52,30 @@ DEPLOY_REPO_DIR = os.environ.get("DEPLOY_REPO_DIR", "/home/dayna/Documents/homes
 DEPLOY_TIMEOUT = int(os.environ.get("DEPLOY_TIMEOUT", "180"))
 
 _LOCK = threading.Lock()
+_CATEGORY_LOCK = threading.Lock()
 _DEPLOY_LOCK = threading.Lock()
 _LAST_DEPLOY: dict = {}
+
+# read-path caches: version changes only on writes, categories only when a badge
+# is added. Reads no longer hold _LOCK; these small caches keep GETs to a single
+# page-search query in steady state.
+_VERSION_CACHE_TTL = float(os.environ.get("LOG_VERSION_CACHE_TTL", "2"))
+_CATEGORIES_CACHE_TTL = float(os.environ.get("LOG_CATEGORIES_CACHE_TTL", "60"))
+_CACHE_LOCK = threading.Lock()
+_CACHE_GENERATION = 0
+_VERSION_CACHE: dict = {"value": None, "expires": 0.0}
+_CATEGORIES_CACHE: dict = {"value": None, "expires": 0.0}
+
+
+def _invalidate_caches() -> None:
+    """Drop cached read data; called after every mutation."""
+    global _CACHE_GENERATION
+    with _CACHE_LOCK:
+        _CACHE_GENERATION += 1
+        _VERSION_CACHE["value"] = None
+        _VERSION_CACHE["expires"] = 0.0
+        _CATEGORIES_CACHE["value"] = None
+        _CATEGORIES_CACHE["expires"] = 0.0
 
 INITIAL_ENTRIES = [
     {
@@ -476,42 +498,66 @@ def _es_get_badges() -> list[str]:
 
 def _load_categories(entries: list[dict] | None = None) -> list[str]:
     """Return categories that currently exist in log entries, pruning stale ones."""
-    meta = _es_get_meta()
-    changed = meta is None
-    raw = meta.get("categories") if meta else None
-    if isinstance(raw, list):
-        stored = [str(item).strip()[:30] for item in raw if str(item).strip()]
-    else:
-        stored = list(DEFAULT_CATEGORIES)
+    if entries is None and _CATEGORIES_CACHE_TTL > 0:
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            cached = _CATEGORIES_CACHE["value"]
+            if cached is not None and now < _CATEGORIES_CACHE["expires"]:
+                return list(cached)
 
-    if entries is None:
-        badges = _es_get_badges()
-    else:
-        badges = [str(entry.get("badge", "")) for entry in entries]
+    # Serialize category recomputation separately from the write lock so a slow
+    # refresh does not block log writes. Re-check the cache after acquiring it.
+    with _CATEGORY_LOCK:
+        if entries is None and _CATEGORIES_CACHE_TTL > 0:
+            now = time.monotonic()
+            with _CACHE_LOCK:
+                cached = _CATEGORIES_CACHE["value"]
+                if cached is not None and now < _CATEGORIES_CACHE["expires"]:
+                    return list(cached)
+                generation = _CACHE_GENERATION
 
-    badge_by_lower: dict[str, str] = {}
-    for badge in badges:
-        cleaned = badge.strip()[:30]
-        if cleaned and cleaned.lower() not in badge_by_lower:
-            badge_by_lower[cleaned.lower()] = cleaned
+        meta = _es_get_meta()
+        changed = meta is None
+        raw = meta.get("categories") if meta else None
+        if isinstance(raw, list):
+            stored = [str(item).strip()[:30] for item in raw if str(item).strip()]
+        else:
+            stored = list(DEFAULT_CATEGORIES)
 
-    categories: list[str] = []
-    seen: set[str] = set()
-    for cat in stored:
-        key = cat.lower()
-        if key in badge_by_lower and key not in seen:
-            categories.append(badge_by_lower[key])
-            seen.add(key)
-    if len(categories) != len(stored):
-        changed = True
+        if entries is None:
+            badges = _es_get_badges()
+        else:
+            badges = [str(entry.get("badge", "")) for entry in entries]
 
-    for badge in badges:
-        if _merge_category(categories, badge):
+        badge_by_lower: dict[str, str] = {}
+        for badge in badges:
+            cleaned = badge.strip()[:30]
+            if cleaned and cleaned.lower() not in badge_by_lower:
+                badge_by_lower[cleaned.lower()] = cleaned
+
+        categories: list[str] = []
+        seen: set[str] = set()
+        for cat in stored:
+            key = cat.lower()
+            if key in badge_by_lower and key not in seen:
+                categories.append(badge_by_lower[key])
+                seen.add(key)
+        if len(categories) != len(stored):
             changed = True
 
-    if changed:
-        _es_save_meta(categories)
-    return categories
+        for badge in badges:
+            if _merge_category(categories, badge):
+                changed = True
+
+        if changed:
+            _es_save_meta(categories)
+
+        if entries is None and _CATEGORIES_CACHE_TTL > 0:
+            with _CACHE_LOCK:
+                if generation == _CACHE_GENERATION:
+                    _CATEGORIES_CACHE["value"] = list(categories)
+                    _CATEGORIES_CACHE["expires"] = time.monotonic() + _CATEGORIES_CACHE_TTL
+        return categories
 
 
 def _serialize_entry(entry: dict) -> dict:
@@ -778,6 +824,16 @@ def _public_base_url(headers) -> str:
 
 def _get_logs_version() -> str:
     """Return a lightweight version token derived from Elasticsearch index state."""
+    if _VERSION_CACHE_TTL > 0:
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            cached = _VERSION_CACHE["value"]
+            if cached is not None and now < _VERSION_CACHE["expires"]:
+                return cached
+            generation = _CACHE_GENERATION
+    else:
+        generation = None
+
     _, data = _es_request(
         "POST",
         f"/{ES_LOGS_INDEX}/_search",
@@ -791,7 +847,13 @@ def _get_logs_version() -> str:
     total = int(data.get("hits", {}).get("total", {}).get("value", 0))
     latest = data.get("aggregations", {}).get("latest", {}).get("value")
     latest_token = str(int(latest)) if isinstance(latest, (int, float)) else "0"
-    return f"{total}:{latest_token}"
+    version = f"{total}:{latest_token}"
+    if _VERSION_CACHE_TTL > 0:
+        with _CACHE_LOCK:
+            if generation == _CACHE_GENERATION:
+                _VERSION_CACHE["value"] = version
+                _VERSION_CACHE["expires"] = time.monotonic() + _VERSION_CACHE_TTL
+    return version
 
 
 def _initialize_storage() -> None:
@@ -1045,21 +1107,20 @@ class LogRequestHandler(BaseHTTPRequestHandler):
             if params is None:
                 return
             try:
-                with _LOCK:
-                    categories = _load_categories()
-                    version = _get_logs_version()
-                    payload = _build_logs_payload(
-                        categories,
-                        version,
-                        page=params["page"],
-                        page_size=params["page_size"],
-                        include_categories=params["include_categories"],
-                        exclude_categories=params["exclude_categories"],
-                        date_from=params["date_from"],
-                        date_to=params["date_to"],
-                        search=params["search"],
-                        prompt_id=params["prompt_id"],
-                    )
+                categories = _load_categories()
+                version = _get_logs_version()
+                payload = _build_logs_payload(
+                    categories,
+                    version,
+                    page=params["page"],
+                    page_size=params["page_size"],
+                    include_categories=params["include_categories"],
+                    exclude_categories=params["exclude_categories"],
+                    date_from=params["date_from"],
+                    date_to=params["date_to"],
+                    search=params["search"],
+                    prompt_id=params["prompt_id"],
+                )
             except ElasticsearchError as exc:
                 self._send_json(500, {"error": str(exc)})
                 return
@@ -1067,8 +1128,7 @@ class LogRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/categories":
             try:
-                with _LOCK:
-                    categories = _load_categories()
+                categories = _load_categories()
             except ElasticsearchError as exc:
                 self._send_json(500, {"error": str(exc)})
                 return
@@ -1245,9 +1305,15 @@ class LogRequestHandler(BaseHTTPRequestHandler):
                 os.replace(html_tmp, html_path)
 
                 _insert_entry(entry)
-                categories = _load_categories()
-                version = _get_logs_version()
+                _invalidate_caches()
         except (OSError, ElasticsearchError) as exc:
+            self._send_json(500, {"error": f"Failed to save upload: {exc}"})
+            return
+
+        try:
+            categories = _load_categories()
+            version = _get_logs_version()
+        except ElasticsearchError as exc:
             self._send_json(500, {"error": f"Failed to save upload: {exc}"})
             return
 
@@ -1333,12 +1399,19 @@ class LogRequestHandler(BaseHTTPRequestHandler):
         try:
             with _LOCK:
                 _insert_entry(entry)
-                categories = _load_categories()
-                version = _get_logs_version()
-                payload = _build_logs_payload(categories, version)
+                _invalidate_caches()
         except ElasticsearchError as exc:
             self._send_json(500, {"error": str(exc)})
             return
+
+        try:
+            categories = _load_categories()
+            version = _get_logs_version()
+            payload = _build_logs_payload(categories, version)
+        except ElasticsearchError as exc:
+            self._send_json(500, {"error": str(exc)})
+            return
+
         payload["entry"] = _serialize_entry(entry)
         self._send_json(201, payload)
 
@@ -1358,12 +1431,20 @@ class LogRequestHandler(BaseHTTPRequestHandler):
 
         try:
             with _LOCK:
-                if not _delete_entry(entry_id):
-                    self._send_json(404, {"error": "Log entry not found."})
-                    return
-                categories = _load_categories()
-                version = _get_logs_version()
-                payload = _build_logs_payload(categories, version)
+                deleted = _delete_entry(entry_id)
+                if deleted:
+                    _invalidate_caches()
+        except ElasticsearchError as exc:
+            self._send_json(500, {"error": str(exc)})
+            return
+        if not deleted:
+            self._send_json(404, {"error": "Log entry not found."})
+            return
+
+        try:
+            categories = _load_categories()
+            version = _get_logs_version()
+            payload = _build_logs_payload(categories, version)
         except ElasticsearchError as exc:
             self._send_json(500, {"error": str(exc)})
             return
