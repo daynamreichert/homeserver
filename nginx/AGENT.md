@@ -49,17 +49,19 @@ Sibling directory `../elasticsearch/` contains the Elasticsearch compose file an
 - **`nginx-app-1`** (`app`): `jc21/nginx-proxy-manager:2.16.0`
   - Ports: `80`, `443`, `81`
   - Mounts `./data`, `./letsencrypt`, `./web/dist/index.html`, `./web/dist/log.html`, `./web/dist/deploy.html`
+  - On `default` and internal `log-api` networks (`log-api` IP `172.30.0.2`, the only trusted proxy peer)
 - **`nginx-log-api-1`** (`log-api`): `python:3.12-alpine`, runs `python3 /app/server.py`
   - Port: `8085`
   - Mounts `./log-api:/app` and `./web/dist/log.html:/app/log.html`
   - `extra_hosts`: `host.docker.internal:host-gateway` (used by deploy over SSH to reach the host)
   - Command installs `openssh-client` at start (required for the deploy SSH flow)
   - Environment:
+    - `TRUSTED_PROXY_IPS` (compose default `172.30.0.2/32`; unset inside `server.py` is fail-closed): only these peers may set client-IP forwarding headers
     - `ELASTICSEARCH_URL=http://elasticsearch:9200`
     - `ELASTICSEARCH_LOGS_INDEX=homelab-logs`
     - `ELASTICSEARCH_META_INDEX=homelab-log-meta`
     - Deploy overrides (also have sane defaults in `server.py`): `DEPLOY_SSH_KEY=/app/deploy_key`, `DEPLOY_KNOWN_HOSTS=/app/known_hosts`, `DEPLOY_SSH_USER=dayna`, `DEPLOY_HOST=host.docker.internal`, `DEPLOY_REPO_DIR=/home/dayna/Documents/homeserver`
-  - On both `default` and external `proxy-net` networks
+  - On internal `log-api` (dedicated bridge shared with `app`, so NPM is the only reachable trusted proxy peer) and external `proxy-net` (to reach Elasticsearch) networks
 - **`elasticsearch`** (from `../elasticsearch/docker-compose.yml`): `docker.elastic.co/elasticsearch/elasticsearch:8.17.0`
   - Single-node, security disabled, port `9200`, on external `proxy-net`
   - Health endpoint reports healthy; has ~1 GB JVM heap
@@ -113,7 +115,7 @@ The build writes `web/dist/index.html`, `web/dist/log.html` and `web/dist/deploy
 
 ## Log API (`log-api/server.py`)
 
-Pure Python 3 stdlib server (`ThreadingHTTPServer`) exposing port `8085`. Access is restricted to private/loopback/link-local client and forwarded IPs. Uses a process-wide `threading.Lock` around storage operations.
+Pure Python 3 stdlib server (`ThreadingHTTPServer`) exposing port `8085`. Access is restricted to private/loopback/link-local client and forwarded IPs, and forwarded headers are only honored when the immediate peer is in `TRUSTED_PROXY_IPS`. Uses a process-wide `threading.Lock` around storage operations.
 
 ### Storage / Elasticsearch
 

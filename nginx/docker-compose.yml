@@ -28,6 +28,11 @@ services:
       - ./web/dist/log.html:/data/nginx/default_www/log.html
       - ./web/dist/deploy.html:/data/nginx/default_www/deploy.html
 
+    networks:
+      default: {}
+      log-api:
+        ipv4_address: 172.30.0.2
+
   log-api:
     image: 'python:3.12-alpine'
     restart: always
@@ -35,6 +40,8 @@ services:
       - '8085:8085'
     environment:
       TZ: "America/New_York"
+      # Only the NPM container (app) may set client-IP forwarding headers.
+      TRUSTED_PROXY_IPS: "${TRUSTED_PROXY_IPS:-172.30.0.2/32}"
       ELASTICSEARCH_URL: "http://elasticsearch:9200"
       ELASTICSEARCH_LOGS_INDEX: "homelab-logs"
       ELASTICSEARCH_META_INDEX: "homelab-log-meta"
@@ -52,10 +59,15 @@ services:
     # python:alpine has no ssh client; install openssh-client at container start.
     command: ["sh", "-c", "apk add --no-cache openssh-client >/dev/null 2>&1 && python3 /app/server.py"]
     networks:
-      - default
+      - log-api
       - proxy-net
 
 networks:
   default: {}
+  log-api:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
   proxy-net:
     external: true
