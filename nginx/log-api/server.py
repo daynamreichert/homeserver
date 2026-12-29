@@ -92,7 +92,7 @@ def _invalidate_caches() -> None:
 INITIAL_ENTRIES = [
     {
         "id": "init-test",
-        "timestamp": "2026-12-18 02:15",
+        "timestamp": "2026-12-18T02:15:00+00:00",
         "badge": "Test",
         "author": "system",
         "title": "Test log entry",
@@ -100,13 +100,57 @@ INITIAL_ENTRIES = [
     },
     {
         "id": "init-setup",
-        "timestamp": "2026-12-18 02:13",
+        "timestamp": "2026-12-18T02:13:00+00:00",
         "badge": "Setup",
         "author": "system",
         "title": "Log page initialized",
         "message": "Added log.html and linked it from the Network Services dashboard.",
     },
 ]
+
+
+def _utc_now() -> datetime:
+    """Return the current time as a timezone-aware UTC datetime."""
+    return datetime.now(timezone.utc)
+
+
+def _format_utc_timestamp(value: datetime | None = None) -> str:
+    """Format a datetime as canonical ISO-8601 UTC with second precision.
+
+    Naive datetimes are interpreted as local time and converted to UTC, matching
+    the legacy semantics of entries written with ``datetime.now()``.
+    """
+    dt = value or _utc_now()
+    if dt.tzinfo is None:
+        dt = dt.astimezone()
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _parse_timestamp(value) -> datetime | None:
+    """Parse a legacy or ISO-8601 timestamp string into a UTC datetime."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        try:
+            parsed = datetime.strptime(raw, "%Y-%m-%d %H:%M")
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return parsed.astimezone(timezone.utc)
+
+
+def _normalize_timestamp(value, fallback: datetime | None = None) -> str:
+    """Normalize any supported timestamp value to canonical ISO-8601 UTC."""
+    parsed = _parse_timestamp(value)
+    if parsed is None:
+        parsed = fallback or _utc_now()
+    return _format_utc_timestamp(parsed)
 
 
 def _parse_ip_address(raw_ip: str):
@@ -417,7 +461,8 @@ def _load_entries() -> list[dict]:
 def _insert_entry(entry: dict) -> None:
     """Index a single log entry and prune anything beyond MAX_ENTRIES."""
     doc = dict(entry)
-    doc["created"] = datetime.now(timezone.utc).isoformat()
+    doc["timestamp"] = _normalize_timestamp(doc.get("timestamp"))
+    doc["created"] = _utc_now().isoformat()
     _es_request(
         "PUT",
         f"/{ES_LOGS_INDEX}/_doc/{urllib.parse.quote(str(entry['id']), safe='')}?refresh=true",
@@ -470,6 +515,7 @@ def _bulk_index_entries(entries: list[dict]) -> None:
         doc = dict(entry)
         entry_id = str(doc.get("id") or uuid.uuid4().hex[:12])
         doc["id"] = entry_id
+        doc["timestamp"] = _normalize_timestamp(doc.get("timestamp"))
         doc["created"] = datetime.fromtimestamp(base - index, tz=timezone.utc).isoformat()
         lines.append(json.dumps({"index": {"_index": ES_LOGS_INDEX, "_id": entry_id}}))
         lines.append(json.dumps(doc))
@@ -1428,7 +1474,7 @@ class LogRequestHandler(BaseHTTPRequestHandler):
 
         entry = {
             "id": uuid.uuid4().hex[:12],
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "timestamp": _format_utc_timestamp(),
             "badge": "Upload",
             "author": author.strip()[:50] or "upload",
             "title": f"Uploaded {md_filename}",
@@ -1536,7 +1582,7 @@ class LogRequestHandler(BaseHTTPRequestHandler):
 
         entry = {
             "id": uuid.uuid4().hex[:12],
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "timestamp": _format_utc_timestamp(),
             "badge": badge,
             "author": author,
             "title": title,

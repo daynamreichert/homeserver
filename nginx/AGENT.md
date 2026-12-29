@@ -122,7 +122,7 @@ Pure Python 3 stdlib server (`ThreadingHTTPServer`) exposing port `8085`. Access
 
 Elasticsearch is the primary store; JSON files are legacy migration input only.
 
-- `homelab-logs` index fields: `id` (keyword), `timestamp` (keyword `YYYY-MM-DD HH:MM`), `badge` (keyword), `author` (keyword), `title` (text + keyword subfield), `message` (text), `prompt_id` (keyword, optional; links an `opencode-loop` result to its ntfy prompt ID), `created` (date).
+- `homelab-logs` index fields: `id` (keyword), `timestamp` (keyword ISO-8601 UTC `YYYY-MM-DDTHH:MM:SS+00:00`), `badge` (keyword), `author` (keyword), `title` (text + keyword subfield), `message` (text), `prompt_id` (keyword, optional; links an `opencode-loop` result to its ntfy prompt ID), `created` (date ISO-8601 UTC).
 - `homelab-log-meta` stores document `_doc/categories` with `categories` and `seeded`.
 - On startup, indices are created if missing. If metadata doc does not exist, `_initialize_storage()` migrates `logs.json` / `categories.json` (or `INITIAL_ENTRIES`) via bulk index and writes metadata.
 - Entry limit is `MAX_ENTRIES = 10000`; new inserts prune oldest entries beyond the cap.
