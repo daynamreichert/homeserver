@@ -15,6 +15,7 @@
 #   NTFY_USER         Username for basic auth
 #   NTFY_PASS         Password for basic auth
 #   LOG_API_URL       Homelab log API base URL (default: http://localhost:8085)
+#   LOG_WRITE_TOKEN   Shared secret for log API write endpoints (X-Api-Key)
 #   OPENCODE_BIN      Path to the opencode binary (default: from PATH)
 #   OPENCODE_MODEL    Model ref for headless sessions
 #                     (default: openrouter/~deepseek/deepseek-flash-latest)
@@ -174,6 +175,10 @@ build_prompt() {
     local id="$2"
     local prompt_id="$3"
     local ntfy_curl
+    local log_api_auth=""
+    if [[ -n "${LOG_WRITE_TOKEN:-}" ]]; then
+        log_api_auth=" -H $(printf '%q' "X-Api-Key: $LOG_WRITE_TOKEN")"
+    fi
     if [[ -n "${NTFY_TOKEN:-}" ]]; then
         ntfy_curl="curl -fsS -H 'Authorization: Bearer $NTFY_TOKEN' -d '<short summary>' $NTFY_URL/$NOTIFY_TOPIC"
     else
@@ -197,7 +202,7 @@ The prompt registry is at $PROMPTS_FILE (maps prompt IDs to ntfy message IDs and
 
 When you are finished you MUST perform these two actions:
 1. Upload a detailed Markdown description of what you did to the homelab log server:
-   curl -fsS -X POST $LOG_API_URL/api/logs \\
+   curl -fsS -X POST $LOG_API_URL/api/logs$log_api_auth \\
      -H 'Content-Type: application/json' \\
      --data-binary @- <<'JSON'
    {"title":"<concise title>","badge":"<Note|Maintenance|Update|Incident|Setup|Test>","author":"opencode-loop","prompt_id":"$prompt_id","message":"<Markdown description of what was done, files changed, commands run, and results>"}

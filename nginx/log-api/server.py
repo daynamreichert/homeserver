@@ -6,6 +6,7 @@ from email.parser import BytesParser
 from email.policy import default as email_policy
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import ipaddress
 import json
 import os
@@ -100,6 +101,11 @@ def _is_local_address(addr) -> bool:
 def _is_local_ip(raw_ip: str) -> bool:
     """Return True if raw_ip belongs to loopback, link-local, or RFC1918/ULA space."""
     return _is_local_address(_parse_ip_address(raw_ip))
+
+
+def _load_write_token() -> str:
+    """Return the optional write API token, or '' when token auth is disabled."""
+    return os.environ.get("LOG_WRITE_TOKEN", "").strip()
 
 
 def _load_trusted_proxy_networks() -> list:
@@ -839,7 +845,7 @@ class LogRequestHandler(BaseHTTPRequestHandler):
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Api-Key")
         self.send_header("Cache-Control", "no-store")
 
     def _send_json(self, status: int, payload: dict) -> None:
@@ -919,6 +925,21 @@ class LogRequestHandler(BaseHTTPRequestHandler):
             if not valid or any(not _is_local_address(addr) for addr in forwarded_addresses):
                 self._send_json(403, {"error": "Access restricted to local network."})
                 return False
+        return True
+
+    def _check_write_access(self) -> bool:
+        """Require local-network access plus, when configured, a valid X-Api-Key."""
+        if not self._check_local_access():
+            return False
+        expected = _load_write_token()
+        if not expected:
+            return True
+        provided = self.headers.get("X-Api-Key")
+        if provided is None or not hmac.compare_digest(
+            provided.encode("utf-8"), expected.encode("utf-8")
+        ):
+            self._send_json(401, {"error": "Missing or invalid API key."})
+            return False
         return True
 
     def _parse_body(self) -> dict | None:
@@ -1245,7 +1266,7 @@ class LogRequestHandler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self) -> None:
-        if not self._check_local_access():
+        if not self._check_write_access():
             return
         path = urllib.parse.urlparse(self.path).path
         if path == "/api/upload":
@@ -1322,7 +1343,7 @@ class LogRequestHandler(BaseHTTPRequestHandler):
         self._send_json(201, payload)
 
     def do_DELETE(self) -> None:
-        if not self._check_local_access():
+        if not self._check_write_access():
             return
         path = urllib.parse.urlparse(self.path).path
         prefix = "/api/logs/"
