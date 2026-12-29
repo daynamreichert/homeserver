@@ -150,7 +150,7 @@ Elasticsearch is the primary store; JSON files are legacy migration input only.
 - `POST /api/preview` JSON `{message}`
   - Returns rendered Markdown `{html}`.
 - `POST /api/upload`
-  - Accepts multipart/JSON/raw Markdown, saves `.md` and rendered `.html` to `UPLOAD_DIR` (default `/app/uploads`), creates an `Upload` log entry.
+  - Accepts JSON (`{content|markdown|message, filename|name, author, title}`) or raw Markdown body (filename via `?filename=`, `X-Filename`, or JSON fields). Saves `.md` and rendered `.html` to `UPLOAD_DIR` (default `/app/uploads`), creates an `Upload` log entry. Rejects `multipart/form-data` with `415`.
 - `GET /api/version`
   - Lightweight token `"<count>:<latest_created_epoch>"` derived from ES aggregation.
 - `GET /api/categories`

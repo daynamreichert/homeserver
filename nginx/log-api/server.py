@@ -3,8 +3,6 @@
 
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
-from email.parser import BytesParser
-from email.policy import default as email_policy
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
@@ -1402,7 +1400,7 @@ class LogRequestHandler(BaseHTTPRequestHandler):
             return
 
         content_type = self.headers.get("Content-Type", "")
-        ctype_lower = content_type.lower()
+        ctype = content_type.split(";", 1)[0].strip().lower()
         raw = self.rfile.read(length)
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         q_filename = query.get("filename", [""])[0]
@@ -1413,49 +1411,19 @@ class LogRequestHandler(BaseHTTPRequestHandler):
         author = ""
         title = ""
 
-        if ctype_lower.startswith("multipart/form-data"):
-            if "\r" in content_type or "\n" in content_type:
-                self._send_json(400, {"error": "Invalid Content-Type header."})
-                return
-            header_blob = (
-                "Content-Type: " + content_type + "\r\nMIME-Version: 1.0\r\n\r\n"
-            ).encode("utf-8", errors="replace")
+        if ctype == "multipart/form-data":
+            self._send_json(
+                415,
+                {
+                    "error": "multipart/form-data is not supported; "
+                    "send application/json or a raw Markdown body."
+                },
+            )
+            return
+        if ctype == "application/json":
             try:
-                message = BytesParser(policy=email_policy).parsebytes(header_blob + raw)
-            except Exception:
-                message = None
-            if message is None or not message.is_multipart():
-                self._send_json(400, {"error": "Invalid multipart upload."})
-                return
-
-            file_part = None
-            fields: dict[str, str] = {}
-            for part in message.iter_parts():
-                part_name = part.get_param("name", header="content-disposition")
-                part_filename = part.get_filename()
-                payload = part.get_payload(decode=True) or b""
-                charset = part.get_content_charset() or "utf-8"
-                text = payload.decode(charset, errors="replace")
-                if part_filename:
-                    if file_part is None:
-                        file_part = (part_filename, text)
-                elif part_name:
-                    fields[part_name] = text
-
-            if file_part is not None:
-                filename, md_text = file_part
-            elif fields.get("content") or fields.get("markdown") or fields.get("message"):
-                md_text = fields.get("content") or fields.get("markdown") or fields.get("message") or ""
-                filename = fields.get("filename") or fields.get("name") or filename
-            else:
-                self._send_json(400, {"error": "No Markdown file found in upload."})
-                return
-            author = fields.get("author", "")
-            title = fields.get("title", "")
-        elif "application/json" in ctype_lower:
-            try:
-                data = json.loads(raw.decode("utf-8", errors="replace"))
-            except json.JSONDecodeError:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
                 self._send_json(400, {"error": "Invalid JSON payload."})
                 return
             if not isinstance(data, dict):
