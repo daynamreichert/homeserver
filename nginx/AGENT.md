@@ -131,8 +131,8 @@ Elasticsearch is the primary store; JSON files are legacy migration input only.
   - Category filters: case-insensitive `term` clauses on `badge`.
   - Date filters: `range` on `timestamp`, `gte` start and `lt` next day after `to`.
   - Text search: `multi_match` over `title^2`, `message`, `author`, `badge`, `timestamp` (`cross_fields`, `AND`).
-  - `from`/`size` pagination, `track_total_hits`, sorted by `created` descending.
-  - Out-of-range pages clamp to the last valid page.
+  - Direct `from`/`size` pagination is capped at `MAX_FROM_RESULTS` (env `LOG_MAX_FROM_RESULTS`, default 1000). Deeper pages use keyset `search_after` pagination with a deterministic `(created, id)` descending sort; page anchors are cached per read generation so sequential paging does one `search_after` query per page.
+  - `track_total_hits` and out-of-range page clamping to the last valid page are preserved.
   - `total_all` comes from a `global` agg with `value_count` on `id`.
   - Categories refresh from a `terms` aggregation on `badge`.
 
