@@ -122,6 +122,59 @@ textarea {
 .status-text.ok { color: var(--success); }
 .status-text.err { color: var(--danger); }
 
+.load-status {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-height: 1.25rem;
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+}
+
+.load-status.error .load-message {
+    color: var(--danger);
+}
+
+.load-message:empty {
+    display: none;
+}
+
+.spinner {
+    display: inline-block;
+    width: 0.85rem;
+    height: 0.85rem;
+    border: 2px solid var(--card-border);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: log-spin 0.7s linear infinite;
+    flex-shrink: 0;
+}
+
+.spinner[hidden],
+.retry-btn[hidden] {
+    display: none;
+}
+
+@keyframes log-spin {
+    to { transform: rotate(360deg); }
+}
+
+.retry-btn {
+    padding: 0.2rem 0.6rem;
+    font-size: 0.72rem;
+}
+
+button:disabled,
+input:disabled,
+select:disabled {
+    cursor: not-allowed;
+}
+
+input:disabled,
+select:disabled {
+    opacity: 0.6;
+}
+
 .log-list {
     display: flex;
     flex-direction: column;
@@ -429,6 +482,12 @@ textarea {
     cursor: not-allowed;
 }
 
+.filter-pill:disabled,
+.page-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
 .results-summary {
     font-size: 0.78rem;
     color: var(--text-secondary);
@@ -498,7 +557,7 @@ textarea {
     transition: all 0.15s ease;
 }
 
-.filter-pill:hover {
+.filter-pill:hover:not(:disabled) {
     color: var(--text-primary);
     border-color: var(--card-hover-border);
 }

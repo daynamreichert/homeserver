@@ -22,6 +22,10 @@ const downloadCsvBtn = byId<HTMLButtonElement>('download-csv');
 const summaryEl = byId<HTMLElement>('results-summary');
 const paginationEl = byId<HTMLElement>('pagination');
 const statusEl = byId<HTMLElement>('action-status');
+const loadStatusEl = byId<HTMLElement>('load-status');
+const loadSpinnerEl = byId<HTMLElement>('load-spinner');
+const loadMessageEl = byId<HTMLElement>('load-message');
+const retryLoadBtn = byId<HTMLButtonElement>('retry-load');
 
 let allEntries: LogEntry[] = [];
 let allCategories: string[] = [];
@@ -36,7 +40,11 @@ let pageSize = 10;
 let pagination: Pagination = { page: 1, page_size: 10, total: 0, total_pages: 0, total_all: 0 };
 let currentVersion = '';
 let isCheckingUpdates = false;
+let isLoading = false;
+let isDownloadingCsv = false;
+let retryTimer: number | undefined;
 let loadSeq = 0;
+const retryDelayMs = 5000;
 const copyTimers = new WeakMap<HTMLButtonElement, number>();
 
 function categoryIndex(list: string[], cat: string): number {
@@ -60,6 +68,7 @@ function renderFilters(categories: string[]): void {
   allBtn.type = 'button';
   allBtn.className = `filter-pill${!hasCategoryFilter() ? ' active' : ''}`;
   allBtn.textContent = 'All';
+  allBtn.disabled = isLoading;
   allBtn.addEventListener('click', () => {
     includedCategories = [];
     excludedCategories = [];
@@ -79,6 +88,7 @@ function renderFilters(categories: string[]): void {
       (isIncluded ? ' active' : '') +
       (isExcluded ? ' exclude' : '');
     btn.textContent = cat;
+    btn.disabled = isLoading;
     btn.setAttribute('aria-pressed', String(isIncluded || isExcluded));
     btn.title = isIncluded
       ? `Including ${cat} \u2014 click to exclude`
@@ -133,6 +143,70 @@ function setStatus(msg: string, kind: string): void {
   statusEl.className = 'status-text' + (kind ? ` ${kind}` : '');
 }
 
+function clearRetryTimer(): void {
+  if (retryTimer !== undefined) {
+    window.clearTimeout(retryTimer);
+    retryTimer = undefined;
+  }
+}
+
+function syncControlDisabledState(): void {
+  const disabled = isLoading;
+  searchEl.disabled = disabled;
+  clearSearchBtn.disabled = disabled;
+  dateFromEl.disabled = disabled;
+  dateToEl.disabled = disabled;
+  clearDatesBtn.disabled = disabled;
+  retryLoadBtn.disabled = disabled;
+  downloadCsvBtn.disabled = disabled || isDownloadingCsv;
+
+  for (const btn of filtersEl.querySelectorAll<HTMLButtonElement>('button')) {
+    btn.disabled = disabled;
+  }
+  for (const btn of paginationEl.querySelectorAll<HTMLButtonElement>('.page-btn')) {
+    btn.disabled = disabled || btn.dataset.boundaryDisabled === 'true';
+  }
+  for (const select of paginationEl.querySelectorAll<HTMLSelectElement>('select')) {
+    select.disabled = disabled;
+  }
+}
+
+function setLoadState(state: 'idle' | 'loading' | 'error'): void {
+  isLoading = state === 'loading';
+  loadStatusEl.className = 'load-status' + (state === 'error' ? ' error' : '');
+  loadStatusEl.setAttribute('aria-busy', String(isLoading));
+  listEl.setAttribute('aria-busy', String(isLoading));
+
+  if (state === 'loading') {
+    loadMessageEl.textContent = 'Loading\u2026';
+    loadSpinnerEl.hidden = false;
+    retryLoadBtn.hidden = true;
+  } else if (state === 'error') {
+    loadMessageEl.textContent = 'Reconnecting to log API\u2026';
+    loadSpinnerEl.hidden = true;
+    retryLoadBtn.hidden = false;
+  } else {
+    loadMessageEl.textContent = '';
+    loadSpinnerEl.hidden = true;
+    retryLoadBtn.hidden = true;
+  }
+
+  syncControlDisabledState();
+}
+
+function scheduleRetry(): void {
+  if (retryTimer !== undefined) return;
+  retryTimer = window.setTimeout(() => {
+    retryTimer = undefined;
+    void loadEntries();
+  }, retryDelayMs);
+}
+
+retryLoadBtn.addEventListener('click', () => {
+  clearRetryTimer();
+  void loadEntries();
+});
+
 function renderPagination(pg: Pagination | undefined): void {
   paginationEl.replaceChildren();
   if (!pg || !pg.total) return;
@@ -143,7 +217,8 @@ function renderPagination(pg: Pagination | undefined): void {
   prevBtn.type = 'button';
   prevBtn.className = 'page-btn';
   prevBtn.textContent = '\u2190 Prev';
-  prevBtn.disabled = current <= 1;
+  prevBtn.disabled = isLoading || current <= 1;
+  prevBtn.dataset.boundaryDisabled = String(current <= 1);
   prevBtn.addEventListener('click', () => {
     if (current > 1) {
       currentPage = current - 1;
@@ -161,7 +236,8 @@ function renderPagination(pg: Pagination | undefined): void {
   nextBtn.type = 'button';
   nextBtn.className = 'page-btn';
   nextBtn.textContent = 'Next \u2192';
-  nextBtn.disabled = current >= totalPages;
+  nextBtn.disabled = isLoading || current >= totalPages;
+  nextBtn.dataset.boundaryDisabled = String(current >= totalPages);
   nextBtn.addEventListener('click', () => {
     if (current < totalPages) {
       currentPage = current + 1;
@@ -181,6 +257,7 @@ function renderPagination(pg: Pagination | undefined): void {
     opt.selected = size === (pg.page_size || pageSize);
     sizeSelect.appendChild(opt);
   }
+  sizeSelect.disabled = isLoading;
   sizeSelect.addEventListener('change', () => {
     pageSize = parseInt(sizeSelect.value, 10) || 10;
     currentPage = 1;
@@ -375,8 +452,9 @@ function buildCsv(entries: LogEntry[]): string {
 }
 
 async function downloadResultsCsv(): Promise<void> {
-  if (downloadCsvBtn.disabled) return;
-  downloadCsvBtn.disabled = true;
+  if (isDownloadingCsv || isLoading) return;
+  isDownloadingCsv = true;
+  syncControlDisabledState();
   downloadCsvBtn.textContent = 'Downloading...';
   try {
     const allEntriesForExport: LogEntry[] = [];
@@ -418,7 +496,8 @@ async function downloadResultsCsv(): Promise<void> {
   } catch {
     setStatus('Could not reach log API on port 8085.', 'err');
   } finally {
-    downloadCsvBtn.disabled = false;
+    isDownloadingCsv = false;
+    syncControlDisabledState();
     downloadCsvBtn.textContent = 'Download Results';
   }
 }
@@ -427,14 +506,22 @@ downloadCsvBtn.addEventListener('click', () => void downloadResultsCsv());
 
 async function loadEntries(): Promise<void> {
   const seq = ++loadSeq;
+  clearRetryTimer();
+  setLoadState('loading');
   try {
     const res = await fetch(`${apiBase}/api/logs?${buildLogQuery()}`, { cache: 'no-store' });
-    if (!res.ok || seq !== loadSeq) return;
+    if (seq !== loadSeq) return;
+    if (!res.ok) {
+      throw new Error(`Log API returned HTTP ${res.status}`);
+    }
     const data = (await res.json()) as LogsPayload;
     if (seq !== loadSeq) return;
     syncState(data);
+    setLoadState('idle');
   } catch {
-    // Keep current entries if API is temporarily unreachable
+    if (seq !== loadSeq) return;
+    setLoadState('error');
+    scheduleRetry();
   }
 }
 
