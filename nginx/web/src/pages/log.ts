@@ -298,10 +298,10 @@ function renderFilters(categories: string[]): void {
     btn.setAttribute(
       'aria-label',
       isIncluded
-        ? `${cat} included. Click to exclude.`
+        ? `Category ${cat}: included. Click to exclude.`
         : isExcluded
-          ? `${cat} excluded. Click to clear.`
-          : `${cat} not filtered. Click to include.`,
+          ? `Category ${cat}: excluded. Click to clear.`
+          : `Category ${cat}: not filtered. Click to include.`,
     );
     btn.title = isIncluded
       ? `Including ${cat} \u2014 click to exclude`
@@ -876,17 +876,23 @@ function syncAllBodyOverflows(): void {
   }
 }
 
+function emptyStateMessage(hasFilters: boolean, totalAll: number): string {
+  if (totalAll === 0) return 'No log entries yet.';
+  return hasFilters
+    ? 'No entries match the current filters.'
+    : 'No log entries yet.';
+}
+
 function renderEntries(entries: LogEntry[], pg: Pagination | undefined): void {
   const totalCount = pg && typeof pg.total === 'number' ? pg.total : entries.length;
   const totalAll = pg && typeof pg.total_all === 'number' ? pg.total_all : entries.length;
   const page = pg && pg.page ? pg.page : 1;
   const size = pg && pg.page_size ? pg.page_size : pageSize;
   const hasFilters = Boolean(hasCategoryFilter() || dateFrom || dateTo || searchQuery || promptId);
+  const emptyMessage = emptyStateMessage(hasFilters, totalAll);
 
-  if (totalCount === 0) {
-    summaryEl.textContent = totalAll === 0
-      ? 'No log entries yet.'
-      : 'No entries match the current filters.';
+  if (totalCount === 0 || entries.length === 0) {
+    summaryEl.textContent = emptyMessage;
   } else {
     const start = (page - 1) * size;
     const end = start + entries.length;
@@ -901,9 +907,7 @@ function renderEntries(entries: LogEntry[], pg: Pagination | undefined): void {
     const empty = document.createElement('p');
     empty.style.textAlign = 'center';
     empty.style.color = 'var(--text-secondary)';
-    empty.textContent = hasFilters
-      ? 'No entries match the current filters.'
-      : 'No log entries yet.';
+    empty.textContent = emptyMessage;
     listEl.appendChild(empty);
     renderPagination(pg);
     return;
