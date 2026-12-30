@@ -271,9 +271,69 @@ select:disabled {
     transition: color 0.15s ease, background-color 0.15s ease;
 }
 
+.delete-btn[hidden] {
+    display: none;
+}
+
 .delete-btn:hover {
     color: var(--danger);
     background: rgba(248, 113, 113, 0.12);
+}
+
+.delete-confirm {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    font-size: 0.75rem;
+    color: var(--danger);
+}
+
+.delete-confirm[hidden] {
+    display: none;
+}
+
+.delete-confirm-msg {
+    max-width: 16rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.delete-confirm-btn,
+.delete-cancel-btn {
+    background: transparent;
+    border: 1px solid var(--card-border);
+    color: var(--text-secondary);
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 0.72rem;
+    font-weight: 500;
+    line-height: 1;
+    padding: 0.25rem 0.5rem;
+    border-radius: 6px;
+    transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.delete-confirm-btn {
+    color: var(--danger);
+    border-color: rgba(248, 113, 113, 0.4);
+    background: rgba(248, 113, 113, 0.12);
+}
+
+.delete-confirm-btn:hover:not(:disabled) {
+    background: rgba(248, 113, 113, 0.25);
+}
+
+.delete-cancel-btn:hover:not(:disabled) {
+    color: var(--text-primary);
+    border-color: var(--card-hover-border);
+}
+
+.delete-confirm-btn:disabled,
+.delete-cancel-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
 }
 
 .log-card h2 {

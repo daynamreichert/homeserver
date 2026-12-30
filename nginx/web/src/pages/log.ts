@@ -451,15 +451,58 @@ function renderEntries(entries: LogEntry[], pg: Pagination | undefined): void {
 
     if (entry.id) {
       const id = entry.id;
+      const titleLabel = entry.title ? `"${entry.title}"` : 'this entry';
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'delete-btn';
-      delBtn.title = 'Delete entry';
+      delBtn.title = `Delete ${titleLabel}`;
+      delBtn.setAttribute('aria-label', `Delete ${titleLabel}`);
       delBtn.textContent = '\u00d7';
+
+      const confirmWrap = document.createElement('span');
+      confirmWrap.className = 'delete-confirm';
+      confirmWrap.hidden = true;
+
+      const confirmMsg = document.createElement('span');
+      confirmMsg.className = 'delete-confirm-msg';
+      confirmMsg.textContent = `Delete ${titleLabel}?`;
+      confirmWrap.appendChild(confirmMsg);
+
+      const confirmBtn = document.createElement('button');
+      confirmBtn.type = 'button';
+      confirmBtn.className = 'delete-confirm-btn';
+      confirmBtn.textContent = 'Delete';
+      confirmWrap.appendChild(confirmBtn);
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'delete-cancel-btn';
+      cancelBtn.textContent = 'Cancel';
+      confirmWrap.appendChild(cancelBtn);
+
       delBtn.addEventListener('click', () => {
-        void deleteEntry(id);
+        confirmWrap.hidden = false;
+        delBtn.hidden = true;
+        cancelBtn.focus();
       });
+      cancelBtn.addEventListener('click', () => {
+        confirmWrap.hidden = true;
+        delBtn.hidden = false;
+        delBtn.focus();
+      });
+      confirmBtn.addEventListener('click', () => {
+        confirmBtn.disabled = true;
+        cancelBtn.disabled = true;
+        void deleteEntry(id).then((deleted) => {
+          if (!deleted) {
+            confirmBtn.disabled = false;
+            cancelBtn.disabled = false;
+          }
+        });
+      });
+
       metaRight.appendChild(delBtn);
+      metaRight.appendChild(confirmWrap);
     }
 
     meta.appendChild(metaLeft);
@@ -690,8 +733,7 @@ listEl.addEventListener('click', async (e) => {
   copyTimers.set(btn, timer);
 });
 
-async function deleteEntry(id: string): Promise<void> {
-  if (!window.confirm('Delete this log entry?')) return;
+async function deleteEntry(id: string): Promise<boolean> {
   try {
     const res = await fetch(`${apiBase}/api/logs/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -699,12 +741,14 @@ async function deleteEntry(id: string): Promise<void> {
     const data = (await res.json()) as ApiError;
     if (!res.ok) {
       setStatus(data.error || 'Failed to delete entry.', 'err');
-      return;
+      return false;
     }
     await loadEntries();
     setStatus('Entry deleted.', 'ok');
+    return true;
   } catch {
     setStatus('Could not reach log API on port 8085.', 'err');
+    return false;
   }
 }
 
