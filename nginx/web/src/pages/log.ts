@@ -166,6 +166,34 @@ function hasCategoryFilter(): boolean {
   return includedCategories.length > 0 || excludedCategories.length > 0;
 }
 
+const categoryToneAliases: Record<string, string> = {
+  maintenance: 'green',
+  incident: 'red',
+  update: 'amber',
+  note: 'blue',
+  setup: 'violet',
+  test: 'pink',
+  upload: 'cyan',
+  warning: 'amber',
+  error: 'red',
+  backup: 'green',
+  deploy: 'violet',
+};
+const categoryTonePalette = ['green', 'red', 'amber', 'blue', 'violet', 'pink', 'cyan'];
+
+function categoryTone(cat: string): string {
+  const key = cat.trim().toLowerCase();
+  if (key in categoryToneAliases) return categoryToneAliases[key];
+  for (const word of key.split(/[^a-z0-9]+/)) {
+    if (word in categoryToneAliases) return categoryToneAliases[word];
+  }
+  let hash = 0;
+  for (let i = 0; i < key.length; i += 1) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  return categoryTonePalette[hash % categoryTonePalette.length];
+}
+
 function renderFilters(categories: string[]): void {
   filtersEl.replaceChildren();
 
@@ -189,13 +217,32 @@ function renderFilters(categories: string[]): void {
     btn.type = 'button';
     const isIncluded = categoryIndex(includedCategories, cat) !== -1;
     const isExcluded = categoryIndex(excludedCategories, cat) !== -1;
+    btn.dataset.tone = categoryTone(cat);
     btn.className =
       'filter-pill' +
       (isIncluded ? ' active' : '') +
       (isExcluded ? ' exclude' : '');
-    btn.textContent = cat;
+    if (isIncluded || isExcluded) {
+      const marker = document.createElement('span');
+      marker.className = 'filter-state-icon';
+      marker.setAttribute('aria-hidden', 'true');
+      marker.textContent = isIncluded ? '\u2713' : '\u2715';
+      btn.appendChild(marker);
+    }
+    const label = document.createElement('span');
+    label.className = 'filter-pill-label';
+    label.textContent = cat;
+    btn.appendChild(label);
     btn.disabled = isLoading;
     btn.setAttribute('aria-pressed', String(isIncluded || isExcluded));
+    btn.setAttribute(
+      'aria-label',
+      isIncluded
+        ? `${cat} included. Click to exclude.`
+        : isExcluded
+          ? `${cat} excluded. Click to clear.`
+          : `${cat} not filtered. Click to include.`,
+    );
     btn.title = isIncluded
       ? `Including ${cat} \u2014 click to exclude`
       : isExcluded
@@ -436,8 +483,10 @@ function renderEntries(entries: LogEntry[], pg: Pagination | undefined): void {
     metaRight.className = 'log-meta-right';
 
     const badgeSpan = document.createElement('span');
+    const badgeText = entry.badge || 'Note';
     badgeSpan.className = 'badge';
-    badgeSpan.textContent = entry.badge || 'Note';
+    badgeSpan.dataset.tone = categoryTone(badgeText);
+    badgeSpan.textContent = badgeText;
     metaRight.appendChild(badgeSpan);
 
     const copyBtn = document.createElement('button');
