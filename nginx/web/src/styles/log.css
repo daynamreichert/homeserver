@@ -645,9 +645,64 @@ select:disabled {
     cursor: not-allowed;
 }
 
+.page-numbers {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+}
+
+.page-number {
+    min-width: 2rem;
+    padding: 0.4rem 0.55rem;
+    text-align: center;
+}
+
+.page-number.current {
+    background: var(--accent-glow);
+    border-color: var(--accent);
+    color: var(--accent);
+    opacity: 1;
+    cursor: default;
+}
+
+.page-ellipsis {
+    color: var(--text-secondary);
+    font-size: 0.8rem;
+    padding: 0 0.15rem;
+    user-select: none;
+}
+
 .page-info {
     font-size: 0.8rem;
     color: var(--text-secondary);
+}
+
+.page-jump {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin: 0;
+}
+
+.page-jump-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+    margin-bottom: 0;
+}
+
+.page-jump-input {
+    width: 4.5rem;
+    padding: 0.3rem 0.5rem;
+    font-size: 0.78rem;
+}
+
+.page-jump-btn {
+    padding: 0.35rem 0.65rem;
+    font-size: 0.78rem;
 }
 
 .page-size {
