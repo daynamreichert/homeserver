@@ -40,6 +40,15 @@
                     <button type="button" id="clear-prompt-id" class="filter-pill prompt-clear-btn">Clear</button>
                 </div>
             </div>
+            <div class="sort-filter-bar" aria-label="Sort logs">
+                <label for="filter-sort">Sort by</label>
+                <select id="filter-sort" aria-label="Sort logs by">
+                    <option value="created">Date</option>
+                    <option value="badge">Category</option>
+                    <option value="author">Author</option>
+                </select>
+                <button type="button" id="sort-order-toggle" class="filter-pill sort-order-btn" title="Sort order: descending. Click to sort ascending.">Descending &#8595;</button>
+            </div>
             <div id="category-filters" class="filter-bar" aria-label="Filter logs by category"></div>
             <p class="filter-legend">
                 Click a category to include it, click again to exclude it, or click once more to clear.

@@ -1,5 +1,5 @@
 import '../styles/log.css';
-import type { ApiError, LogEntry, LogsPayload, LogQueryState, Pagination } from '../lib/types';
+import type { ApiError, LogEntry, LogsPayload, LogQueryState, LogSortField, LogSortOrder, Pagination } from '../lib/types';
 
 const apiBase = `${window.location.protocol}//${window.location.hostname}:8085`;
 
@@ -24,6 +24,8 @@ const searchEl = byId<HTMLInputElement>('filter-search');
 const clearSearchBtn = byId<HTMLButtonElement>('clear-search');
 const promptIdEl = byId<HTMLInputElement>('filter-prompt-id');
 const clearPromptIdBtn = byId<HTMLButtonElement>('clear-prompt-id');
+const sortByEl = byId<HTMLSelectElement>('filter-sort');
+const sortOrderBtn = byId<HTMLButtonElement>('sort-order-toggle');
 const downloadCsvBtn = byId<HTMLButtonElement>('download-csv');
 const summaryEl = byId<HTMLElement>('results-summary');
 const paginationEl = byId<HTMLElement>('pagination');
@@ -35,6 +37,9 @@ const retryLoadBtn = byId<HTMLButtonElement>('retry-load');
 
 const pageSizeOptions = [10, 25, 50, 100];
 const defaultPageSize = 10;
+const sortFields: LogSortField[] = ['created', 'badge', 'author'];
+const defaultSortField: LogSortField = 'created';
+const defaultSortOrder: LogSortOrder = 'desc';
 
 let allEntries: LogEntry[] = [];
 let allCategories: string[] = [];
@@ -45,6 +50,8 @@ let dateFrom = initialQueryState.dateFrom;
 let dateTo = initialQueryState.dateTo;
 let searchQuery = initialQueryState.searchQuery;
 let promptId = initialQueryState.promptId;
+let sortField = initialQueryState.sortField;
+let sortOrder = initialQueryState.sortOrder;
 let searchTimer: number | undefined;
 let promptTimer: number | undefined;
 let dateTimer: number | undefined;
@@ -55,6 +62,7 @@ dateToEl.value = dateTo;
 searchEl.value = searchQuery;
 promptIdEl.value = promptId;
 updateDatePresetStates();
+updateSortControls();
 let pagination: Pagination = { page: 1, page_size: 10, total: 0, total_pages: 0, total_all: 0 };
 let currentVersion = '';
 let isCheckingUpdates = false;
@@ -106,6 +114,27 @@ function parsePromptId(value: string | null): string {
   return (value || '').trim().slice(0, 64);
 }
 
+function parseSortField(value: string | null): LogSortField {
+  const raw = (value || '').trim().toLowerCase();
+  return (sortFields as string[]).includes(raw) ? (raw as LogSortField) : defaultSortField;
+}
+
+function parseSortOrder(value: string | null): LogSortOrder {
+  const raw = (value || '').trim().toLowerCase();
+  return raw === 'asc' || raw === 'desc' ? raw : defaultSortOrder;
+}
+
+function updateSortControls(): void {
+  sortByEl.value = sortField;
+  const descending = sortOrder === 'desc';
+  sortOrderBtn.textContent = descending ? 'Descending \u2193' : 'Ascending \u2191';
+  const label =
+    `Sort order: ${descending ? 'descending' : 'ascending'}. ` +
+    `Click to sort ${descending ? 'ascending' : 'descending'}.`;
+  sortOrderBtn.setAttribute('aria-label', label);
+  sortOrderBtn.title = label;
+}
+
 function readQueryStateFromUrl(): LogQueryState {
   const params = new URLSearchParams(window.location.search);
   const included = uniqueCategories(params.getAll('include'));
@@ -121,6 +150,8 @@ function readQueryStateFromUrl(): LogQueryState {
     dateTo: parseDateParam(params.get('to')),
     searchQuery: (params.get('q') || '').trim(),
     promptId: parsePromptId(params.get('prompt_id')),
+    sortField: parseSortField(params.get('sort')),
+    sortOrder: parseSortOrder(params.get('order')),
     currentPage: parsePositiveInt(params.get('page'), 1),
     pageSize: pageSizeOptions.includes(parsedPageSize) ? parsedPageSize : defaultPageSize,
   };
@@ -134,6 +165,8 @@ function getQueryState(): LogQueryState {
     dateTo,
     searchQuery,
     promptId,
+    sortField,
+    sortOrder,
     currentPage,
     pageSize,
   };
@@ -147,6 +180,8 @@ function serializeQueryState(state: LogQueryState): string {
   if (state.dateTo) params.set('to', state.dateTo);
   if (state.searchQuery) params.set('q', state.searchQuery);
   if (state.promptId) params.set('prompt_id', state.promptId);
+  if (state.sortField !== defaultSortField) params.set('sort', state.sortField);
+  if (state.sortOrder !== defaultSortOrder) params.set('order', state.sortOrder);
   params.set('page', String(state.currentPage));
   params.set('page_size', String(state.pageSize));
   return params.toString();
@@ -171,6 +206,8 @@ function applyQueryState(state: LogQueryState): void {
   dateTo = state.dateTo;
   searchQuery = state.searchQuery;
   promptId = state.promptId;
+  sortField = state.sortField;
+  sortOrder = state.sortOrder;
   currentPage = state.currentPage;
   pageSize = state.pageSize;
   dateFromEl.value = dateFrom;
@@ -179,6 +216,7 @@ function applyQueryState(state: LogQueryState): void {
   promptIdEl.value = promptId;
   setDateFilterError('');
   updateDatePresetStates();
+  updateSortControls();
   if (allCategories.length > 0) {
     renderFilters(allCategories);
   }
@@ -332,6 +370,8 @@ function syncControlDisabledState(): void {
   clearSearchBtn.disabled = disabled;
   promptIdEl.disabled = disabled;
   clearPromptIdBtn.disabled = disabled;
+  sortByEl.disabled = disabled;
+  sortOrderBtn.disabled = disabled;
   dateFromEl.disabled = disabled;
   dateToEl.disabled = disabled;
   clearDatesBtn.disabled = disabled;
@@ -874,6 +914,10 @@ function renderEntries(entries: LogEntry[], pg: Pagination | undefined): void {
   let currentGroupKey: string | null = null;
   let currentGroupEl: HTMLElement | null = null;
   for (const entry of entries) {
+    if (sortField !== 'created') {
+      listEl.appendChild(createEntryCard(entry, nowMs));
+      continue;
+    }
     const parsed = parseTimestamp(entry.timestamp);
     const dayKey = parsed ? localDayKey(parsed) : 'unknown';
     if (dayKey !== currentGroupKey || !currentGroupEl) {
@@ -1064,6 +1108,22 @@ clearPromptIdBtn.addEventListener('click', () => {
   promptIdEl.focus();
 });
 
+sortByEl.addEventListener('change', () => {
+  sortField = parseSortField(sortByEl.value);
+  currentPage = 1;
+  updateSortControls();
+  updateUrl('push');
+  void loadEntries();
+});
+sortOrderBtn.addEventListener('click', () => {
+  if (isLoading) return;
+  sortOrder = sortOrder === 'desc' ? 'asc' : 'desc';
+  currentPage = 1;
+  updateSortControls();
+  updateUrl('push');
+  void loadEntries();
+});
+
 function appendFilterParams(params: URLSearchParams): void {
   for (const cat of includedCategories) params.append('include', cat);
   for (const cat of excludedCategories) params.append('exclude', cat);
@@ -1071,6 +1131,8 @@ function appendFilterParams(params: URLSearchParams): void {
   if (dateTo) params.set('to', dateTo);
   if (searchQuery) params.set('q', searchQuery);
   if (promptId) params.set('prompt_id', promptId);
+  if (sortField !== defaultSortField) params.set('sort', sortField);
+  if (sortOrder !== defaultSortOrder) params.set('order', sortOrder);
 }
 
 function buildLogQuery(): string {

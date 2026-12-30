@@ -24,6 +24,9 @@ export interface LogsPayload {
   pagination?: Partial<Pagination>;
 }
 
+export type LogSortField = 'created' | 'badge' | 'author';
+export type LogSortOrder = 'asc' | 'desc';
+
 export interface LogQueryState {
   includedCategories: string[];
   excludedCategories: string[];
@@ -31,6 +34,8 @@ export interface LogQueryState {
   dateTo: string;
   searchQuery: string;
   promptId: string;
+  sortField: LogSortField;
+  sortOrder: LogSortOrder;
   currentPage: number;
   pageSize: number;
 }
