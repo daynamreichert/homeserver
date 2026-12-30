@@ -532,6 +532,201 @@ function renderPagination(pg: Pagination | undefined): void {
   paginationEl.appendChild(sizeLabel);
 }
 
+function parseTimestamp(raw: string | undefined): Date | null {
+  const value = (raw || '').trim();
+  if (!value) return null;
+  // Support both canonical ISO-8601 timestamps and legacy "YYYY-MM-DD HH:MM"
+  // strings. Timestamps without an explicit offset are interpreted as local
+  // time, matching the log API's legacy semantics.
+  const normalized = value.replace(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})/, '$1T$2');
+  const parsed = new Date(normalized);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed;
+}
+
+function localDayKey(date: Date): string {
+  return (
+    `${date.getFullYear()}-` +
+    `${String(date.getMonth() + 1).padStart(2, '0')}-` +
+    String(date.getDate()).padStart(2, '0')
+  );
+}
+
+function calendarDayDiff(earlier: Date, later: Date): number {
+  const earlierStart = new Date(earlier.getFullYear(), earlier.getMonth(), earlier.getDate()).getTime();
+  const laterStart = new Date(later.getFullYear(), later.getMonth(), later.getDate()).getTime();
+  return Math.round((laterStart - earlierStart) / 86400000);
+}
+
+function formatRelativeTimestamp(raw: string | undefined, nowMs: number): string {
+  const date = parseTimestamp(raw);
+  if (!date) return raw || '';
+  const now = new Date(nowMs);
+  const diffMs = nowMs - date.getTime();
+  if (diffMs < 60000) return 'just now';
+  const minutes = Math.floor(diffMs / 60000);
+  if (minutes < 60) return `${minutes} min ago`;
+  const dayDiff = calendarDayDiff(date, now);
+  if (dayDiff <= 0) {
+    const hours = Math.floor(minutes / 60);
+    return `${hours} hr ago`;
+  }
+  if (dayDiff === 1) return 'yesterday';
+  if (dayDiff < 7) return `${dayDiff} days ago`;
+  return date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+function formatDayHeader(dayKey: string, now: Date): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) return 'Unknown date';
+  const [year, month, day] = dayKey.split('-').map((part) => parseInt(part, 10));
+  const date = new Date(year, month - 1, day);
+  if (Number.isNaN(date.getTime())) return 'Unknown date';
+  const nowKey = localDayKey(now);
+  if (dayKey === nowKey) return 'Today';
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (dayKey === localDayKey(yesterday)) return 'Yesterday';
+  return date.toLocaleDateString(undefined, {
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  });
+}
+
+function updateRelativeTimestamps(): void {
+  const nowMs = Date.now();
+  const now = new Date(nowMs);
+  for (const dateEl of listEl.querySelectorAll<HTMLElement>('.log-date[data-timestamp]')) {
+    dateEl.textContent = formatRelativeTimestamp(dateEl.dataset.timestamp || '', nowMs);
+  }
+  for (const header of listEl.querySelectorAll<HTMLElement>('.log-day-header[data-day]')) {
+    header.textContent = formatDayHeader(header.dataset.day || '', now);
+  }
+}
+
+function createEntryCard(entry: LogEntry, nowMs: number): HTMLElement {
+  const article = document.createElement('article');
+  article.className = 'log-card';
+
+  const meta = document.createElement('div');
+  meta.className = 'log-meta';
+
+  const metaLeft = document.createElement('div');
+  metaLeft.className = 'log-meta-left';
+
+  const dateSpan = document.createElement('span');
+  dateSpan.className = 'log-date';
+  dateSpan.dataset.timestamp = entry.timestamp || '';
+  dateSpan.textContent = formatRelativeTimestamp(entry.timestamp, nowMs);
+  if (entry.timestamp) {
+    dateSpan.title = entry.timestamp;
+  }
+  metaLeft.appendChild(dateSpan);
+
+  if (entry.author) {
+    const authorSpan = document.createElement('span');
+    authorSpan.className = 'log-author';
+    authorSpan.textContent = `by ${entry.author}`;
+    metaLeft.appendChild(authorSpan);
+  }
+
+  const metaRight = document.createElement('div');
+  metaRight.className = 'log-meta-right';
+
+  const badgeSpan = document.createElement('span');
+  const badgeText = entry.badge || 'Note';
+  badgeSpan.className = 'badge';
+  badgeSpan.dataset.tone = categoryTone(badgeText);
+  badgeSpan.textContent = badgeText;
+  metaRight.appendChild(badgeSpan);
+
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'copy-btn';
+  copyBtn.title = 'Copy markdown';
+  copyBtn.setAttribute('aria-label', 'Copy markdown');
+  copyBtn.dataset.md = entry.message || '';
+  copyBtn.textContent = 'Copy MD';
+  metaRight.appendChild(copyBtn);
+
+  if (entry.id) {
+    const id = entry.id;
+    const titleLabel = entry.title ? `"${entry.title}"` : 'this entry';
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'delete-btn';
+    delBtn.title = `Delete ${titleLabel}`;
+    delBtn.setAttribute('aria-label', `Delete ${titleLabel}`);
+    delBtn.textContent = '\u00d7';
+
+    const confirmWrap = document.createElement('span');
+    confirmWrap.className = 'delete-confirm';
+    confirmWrap.hidden = true;
+
+    const confirmMsg = document.createElement('span');
+    confirmMsg.className = 'delete-confirm-msg';
+    confirmMsg.textContent = `Delete ${titleLabel}?`;
+    confirmWrap.appendChild(confirmMsg);
+
+    const confirmBtn = document.createElement('button');
+    confirmBtn.type = 'button';
+    confirmBtn.className = 'delete-confirm-btn';
+    confirmBtn.textContent = 'Delete';
+    confirmWrap.appendChild(confirmBtn);
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'delete-cancel-btn';
+    cancelBtn.textContent = 'Cancel';
+    confirmWrap.appendChild(cancelBtn);
+
+    delBtn.addEventListener('click', () => {
+      confirmWrap.hidden = false;
+      delBtn.hidden = true;
+      cancelBtn.focus();
+    });
+    cancelBtn.addEventListener('click', () => {
+      confirmWrap.hidden = true;
+      delBtn.hidden = false;
+      delBtn.focus();
+    });
+    confirmBtn.addEventListener('click', () => {
+      confirmBtn.disabled = true;
+      cancelBtn.disabled = true;
+      void deleteEntry(id).then((deleted) => {
+        if (!deleted) {
+          confirmBtn.disabled = false;
+          cancelBtn.disabled = false;
+        }
+      });
+    });
+
+    metaRight.appendChild(delBtn);
+    metaRight.appendChild(confirmWrap);
+  }
+
+  meta.appendChild(metaLeft);
+  meta.appendChild(metaRight);
+
+  const h2 = document.createElement('h2');
+  h2.textContent = entry.title || '';
+
+  const bodyDiv = document.createElement('div');
+  bodyDiv.className = 'log-body';
+  if (typeof entry.message_html === 'string') {
+    bodyDiv.innerHTML = entry.message_html;
+  } else {
+    const fallbackP = document.createElement('p');
+    fallbackP.textContent = entry.message || '';
+    bodyDiv.appendChild(fallbackP);
+  }
+
+  article.appendChild(meta);
+  article.appendChild(h2);
+  article.appendChild(bodyDiv);
+  return article;
+}
+
 function renderEntries(entries: LogEntry[], pg: Pagination | undefined): void {
   const totalCount = pg && typeof pg.total === 'number' ? pg.total : entries.length;
   const totalAll = pg && typeof pg.total_all === 'number' ? pg.total_all : entries.length;
@@ -565,123 +760,27 @@ function renderEntries(entries: LogEntry[], pg: Pagination | undefined): void {
     return;
   }
 
+  const nowMs = Date.now();
+  const now = new Date(nowMs);
+  let currentGroupKey: string | null = null;
+  let currentGroupEl: HTMLElement | null = null;
   for (const entry of entries) {
-    const article = document.createElement('article');
-    article.className = 'log-card';
-
-    const meta = document.createElement('div');
-    meta.className = 'log-meta';
-
-    const metaLeft = document.createElement('div');
-    metaLeft.className = 'log-meta-left';
-
-    const dateSpan = document.createElement('span');
-    dateSpan.className = 'log-date';
-    dateSpan.textContent = entry.timestamp || '';
-    metaLeft.appendChild(dateSpan);
-
-    if (entry.author) {
-      const authorSpan = document.createElement('span');
-      authorSpan.className = 'log-author';
-      authorSpan.textContent = `by ${entry.author}`;
-      metaLeft.appendChild(authorSpan);
+    const parsed = parseTimestamp(entry.timestamp);
+    const dayKey = parsed ? localDayKey(parsed) : 'unknown';
+    if (dayKey !== currentGroupKey || !currentGroupEl) {
+      currentGroupKey = dayKey;
+      currentGroupEl = document.createElement('section');
+      currentGroupEl.className = 'log-day-group';
+      const header = document.createElement('div');
+      header.className = 'log-day-header';
+      header.setAttribute('role', 'heading');
+      header.setAttribute('aria-level', '2');
+      header.dataset.day = dayKey;
+      header.textContent = formatDayHeader(dayKey, now);
+      currentGroupEl.appendChild(header);
+      listEl.appendChild(currentGroupEl);
     }
-
-    const metaRight = document.createElement('div');
-    metaRight.className = 'log-meta-right';
-
-    const badgeSpan = document.createElement('span');
-    const badgeText = entry.badge || 'Note';
-    badgeSpan.className = 'badge';
-    badgeSpan.dataset.tone = categoryTone(badgeText);
-    badgeSpan.textContent = badgeText;
-    metaRight.appendChild(badgeSpan);
-
-    const copyBtn = document.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.className = 'copy-btn';
-    copyBtn.title = 'Copy markdown';
-    copyBtn.setAttribute('aria-label', 'Copy markdown');
-    copyBtn.dataset.md = entry.message || '';
-    copyBtn.textContent = 'Copy MD';
-    metaRight.appendChild(copyBtn);
-
-    if (entry.id) {
-      const id = entry.id;
-      const titleLabel = entry.title ? `"${entry.title}"` : 'this entry';
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'delete-btn';
-      delBtn.title = `Delete ${titleLabel}`;
-      delBtn.setAttribute('aria-label', `Delete ${titleLabel}`);
-      delBtn.textContent = '\u00d7';
-
-      const confirmWrap = document.createElement('span');
-      confirmWrap.className = 'delete-confirm';
-      confirmWrap.hidden = true;
-
-      const confirmMsg = document.createElement('span');
-      confirmMsg.className = 'delete-confirm-msg';
-      confirmMsg.textContent = `Delete ${titleLabel}?`;
-      confirmWrap.appendChild(confirmMsg);
-
-      const confirmBtn = document.createElement('button');
-      confirmBtn.type = 'button';
-      confirmBtn.className = 'delete-confirm-btn';
-      confirmBtn.textContent = 'Delete';
-      confirmWrap.appendChild(confirmBtn);
-
-      const cancelBtn = document.createElement('button');
-      cancelBtn.type = 'button';
-      cancelBtn.className = 'delete-cancel-btn';
-      cancelBtn.textContent = 'Cancel';
-      confirmWrap.appendChild(cancelBtn);
-
-      delBtn.addEventListener('click', () => {
-        confirmWrap.hidden = false;
-        delBtn.hidden = true;
-        cancelBtn.focus();
-      });
-      cancelBtn.addEventListener('click', () => {
-        confirmWrap.hidden = true;
-        delBtn.hidden = false;
-        delBtn.focus();
-      });
-      confirmBtn.addEventListener('click', () => {
-        confirmBtn.disabled = true;
-        cancelBtn.disabled = true;
-        void deleteEntry(id).then((deleted) => {
-          if (!deleted) {
-            confirmBtn.disabled = false;
-            cancelBtn.disabled = false;
-          }
-        });
-      });
-
-      metaRight.appendChild(delBtn);
-      metaRight.appendChild(confirmWrap);
-    }
-
-    meta.appendChild(metaLeft);
-    meta.appendChild(metaRight);
-
-    const h2 = document.createElement('h2');
-    h2.textContent = entry.title || '';
-
-    const bodyDiv = document.createElement('div');
-    bodyDiv.className = 'log-body';
-    if (typeof entry.message_html === 'string') {
-      bodyDiv.innerHTML = entry.message_html;
-    } else {
-      const fallbackP = document.createElement('p');
-      fallbackP.textContent = entry.message || '';
-      bodyDiv.appendChild(fallbackP);
-    }
-
-    article.appendChild(meta);
-    article.appendChild(h2);
-    article.appendChild(bodyDiv);
-    listEl.appendChild(article);
+    currentGroupEl.appendChild(createEntryCard(entry, nowMs));
   }
   renderPagination(pg);
 }
@@ -928,8 +1027,10 @@ async function checkForUpdates(): Promise<void> {
 
 void loadEntries();
 window.setInterval(() => void checkForUpdates(), 3000);
+window.setInterval(updateRelativeTimestamps, 60000);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
+    updateRelativeTimestamps();
     void checkForUpdates();
   }
 });
