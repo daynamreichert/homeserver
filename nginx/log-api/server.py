@@ -423,10 +423,136 @@ def _es_request(
     return status, parsed
 
 
+class ES:
+    """Thin Elasticsearch client wrapper.
+
+    Centralizes index/doc URL construction and quoting of document IDs so call
+    sites cannot accidentally interpolate an unescaped value into a request
+    path.
+    """
+
+    @staticmethod
+    def _quote(value) -> str:
+        """URL-quote one path segment (including slashes in document IDs)."""
+        return urllib.parse.quote(str(value), safe="")
+
+    @classmethod
+    def _index_path(cls, index: str, *segments) -> str:
+        """Build an index-scoped path with every segment safely quoted."""
+        parts = [cls._quote(index)]
+        parts.extend(cls._quote(segment) for segment in segments)
+        return "/" + "/".join(parts)
+
+    @classmethod
+    def _doc_path(cls, index: str, doc_id, refresh: bool = False) -> str:
+        """Build a document path, optionally requesting an immediate refresh."""
+        path = cls._index_path(index, "_doc", doc_id)
+        return f"{path}?refresh=true" if refresh else path
+
+    @classmethod
+    def ping(cls, timeout: float = 5) -> None:
+        """Issue a cheap root request to verify Elasticsearch is reachable."""
+        _es_request("GET", "/", timeout=timeout)
+
+    @classmethod
+    def ensure_index(cls, index: str, body: dict) -> None:
+        """Create an index if it does not already exist."""
+        path = "/" + cls._quote(index)
+        status, _ = _es_request("GET", path, ignore_statuses=(404,))
+        if status == 404:
+            _es_request("PUT", path, body, ignore_statuses=(400,))
+
+    @classmethod
+    def put_mapping(cls, index: str, properties: dict) -> None:
+        """Apply a property mapping to an existing index."""
+        _es_request(
+            "PUT",
+            cls._index_path(index, "_mapping"),
+            {"properties": properties},
+            ignore_statuses=(400,),
+        )
+
+    @classmethod
+    def search(cls, body: dict, index: str | None = None) -> dict:
+        """Run a search request against the logs index (or an explicit index)."""
+        target = ES_LOGS_INDEX if index is None else index
+        _, data = _es_request("POST", cls._index_path(target, "_search"), body)
+        return data
+
+    @classmethod
+    def index_doc(cls, doc_id, document: dict, index: str | None = None, refresh: bool = True) -> None:
+        """Index one document by ID, quoting the ID as a single path segment."""
+        target = ES_LOGS_INDEX if index is None else index
+        _es_request(
+            "PUT",
+            cls._doc_path(target, doc_id, refresh=refresh),
+            document,
+        )
+
+    @classmethod
+    def get_meta(cls) -> dict | None:
+        """Return the metadata document (categories, seeded flag) if present."""
+        status, data = _es_request(
+            "GET",
+            cls._doc_path(ES_META_INDEX, "categories"),
+            ignore_statuses=(404,),
+        )
+        if status == 404 or not data.get("found"):
+            return None
+        source = data.get("_source")
+        return source if isinstance(source, dict) else None
+
+    @classmethod
+    def save_meta(cls, categories: list[str], seeded: bool = True) -> None:
+        """Persist the metadata document to Elasticsearch."""
+        _es_request(
+            "PUT",
+            cls._doc_path(ES_META_INDEX, "categories", refresh=True),
+            {"seeded": seeded, "categories": categories},
+        )
+
+    @classmethod
+    def delete(cls, doc_id, index: str | None = None, refresh: bool = True) -> bool:
+        """Delete one document by ID; return False when it did not exist."""
+        target = ES_LOGS_INDEX if index is None else index
+        status, _ = _es_request(
+            "DELETE",
+            cls._doc_path(target, doc_id, refresh=refresh),
+            ignore_statuses=(404,),
+        )
+        return status != 404
+
+    @classmethod
+    def bulk_index(cls, entries: list[dict], index: str | None = None) -> None:
+        """Index multiple log entries in one bulk request."""
+        if not entries:
+            return
+        target = ES_LOGS_INDEX if index is None else index
+        lines: list[str] = []
+        base = time.time()
+        for position, entry in enumerate(entries[:MAX_ENTRIES]):
+            doc = dict(entry)
+            entry_id = str(doc.get("id") or uuid.uuid4().hex[:12])
+            doc["id"] = entry_id
+            doc["timestamp"] = _normalize_timestamp(doc.get("timestamp"))
+            doc["created"] = datetime.fromtimestamp(
+                base - position, tz=timezone.utc
+            ).isoformat()
+            lines.append(json.dumps({"index": {"_index": target, "_id": entry_id}}))
+            lines.append(json.dumps(doc))
+        payload = ("\n".join(lines) + "\n").encode("utf-8")
+        _es_request(
+            "POST",
+            "/_bulk?refresh=true",
+            raw_body=payload,
+            content_type="application/x-ndjson",
+        )
+
+
 def _es_ping(timeout: float = 5) -> bool:
     """Return True when Elasticsearch responds to a cheap root request."""
     try:
-        _es_request("GET", "/", timeout=timeout)
+        ES.ping(timeout=timeout)
     except ElasticsearchError:
         return False
     return True
@@ -434,14 +560,12 @@ def _es_ping(timeout: float = 5) -> bool:
 
 def _es_ensure_index(index: str, body: dict) -> None:
     """Create an Elasticsearch index if it does not already exist."""
-    status, _ = _es_request("GET", f"/{index}", ignore_statuses=(404,))
-    if status == 404:
-        _es_request("PUT", f"/{index}", body, ignore_statuses=(400,))
+    ES.ensure_index(index, body)
 
 
 def _es_ensure_indices() -> None:
     """Ensure the logs and metadata indices exist."""
-    _es_ensure_index(
+    ES.ensure_index(
         ES_LOGS_INDEX,
         {
             "mappings": {
@@ -462,32 +586,18 @@ def _es_ensure_indices() -> None:
         },
     )
     # Add prompt_id to pre-existing indices created before prompt IDs existed.
-    _es_request(
-        "PUT",
-        f"/{ES_LOGS_INDEX}/_mapping",
-        {"properties": {"prompt_id": {"type": "keyword"}}},
-        ignore_statuses=(400,),
-    )
-    _es_ensure_index(ES_META_INDEX, {"mappings": {"properties": {"categories": {"type": "keyword"}}}})
+    ES.put_mapping(ES_LOGS_INDEX, {"prompt_id": {"type": "keyword"}})
+    ES.ensure_index(ES_META_INDEX, {"mappings": {"properties": {"categories": {"type": "keyword"}}}})
 
 
 def _es_get_meta() -> dict | None:
     """Return the metadata document (categories, seeded flag) if present."""
-    status, data = _es_request(
-        "GET", f"/{ES_META_INDEX}/_doc/categories", ignore_statuses=(404,)
-    )
-    if status == 404 or not data.get("found"):
-        return None
-    return data.get("_source") if isinstance(data.get("_source"), dict) else None
+    return ES.get_meta()
 
 
 def _es_save_meta(categories: list[str], seeded: bool = True) -> None:
     """Persist the metadata document to Elasticsearch."""
-    _es_request(
-        "PUT",
-        f"/{ES_META_INDEX}/_doc/categories?refresh=true",
-        {"seeded": seeded, "categories": categories},
-    )
+    ES.save_meta(categories, seeded=seeded)
 
 
 def _entries_from_search(data: dict) -> list[dict]:
@@ -505,14 +615,12 @@ def _entries_from_search(data: dict) -> list[dict]:
 
 def _load_entries() -> list[dict]:
     """Load persisted log entries from Elasticsearch."""
-    _, data = _es_request(
-        "POST",
-        f"/{ES_LOGS_INDEX}/_search",
+    data = ES.search(
         {
             "size": MAX_ENTRIES,
             "query": {"match_all": {}},
             "sort": [{"created": {"order": "desc"}}],
-        },
+        }
     )
     return _entries_from_search(data)
 
@@ -522,69 +630,32 @@ def _insert_entry(entry: dict) -> None:
     doc = dict(entry)
     doc["timestamp"] = _normalize_timestamp(doc.get("timestamp"))
     doc["created"] = _utc_now().isoformat()
-    _es_request(
-        "PUT",
-        f"/{ES_LOGS_INDEX}/_doc/{urllib.parse.quote(str(entry['id']), safe='')}?refresh=true",
-        doc,
-    )
-    _, data = _es_request(
-        "POST",
-        f"/{ES_LOGS_INDEX}/_search",
-        {"size": 0, "track_total_hits": True, "query": {"match_all": {}}},
-    )
+    ES.index_doc(entry["id"], doc)
+    data = ES.search({"size": 0, "track_total_hits": True, "query": {"match_all": {}}})
     total = int(data.get("hits", {}).get("total", {}).get("value", 0))
     extra = total - MAX_ENTRIES
     if extra <= 0:
         return
-    _, oldest = _es_request(
-        "POST",
-        f"/{ES_LOGS_INDEX}/_search",
+    oldest = ES.search(
         {
             "size": min(extra, 1000),
             "query": {"match_all": {}},
             "sort": [{"created": {"order": "asc"}}],
             "_source": False,
-        },
+        }
     )
     for hit in oldest.get("hits", {}).get("hits", []):
-        _es_request(
-            "DELETE",
-            f"/{ES_LOGS_INDEX}/_doc/{urllib.parse.quote(str(hit.get('_id')), safe='')}?refresh=true",
-            ignore_statuses=(404,),
-        )
+        ES.delete(hit.get("_id"))
 
 
 def _delete_entry(entry_id: str) -> bool:
     """Delete a log entry by id; return False if it did not exist."""
-    status, _ = _es_request(
-        "DELETE",
-        f"/{ES_LOGS_INDEX}/_doc/{urllib.parse.quote(entry_id, safe='')}?refresh=true",
-        ignore_statuses=(404,),
-    )
-    return status != 404
+    return ES.delete(entry_id)
 
 
 def _bulk_index_entries(entries: list[dict]) -> None:
     """Index multiple entries in one bulk request (used for one-time migration)."""
-    if not entries:
-        return
-    lines: list[str] = []
-    base = time.time()
-    for index, entry in enumerate(entries[:MAX_ENTRIES]):
-        doc = dict(entry)
-        entry_id = str(doc.get("id") or uuid.uuid4().hex[:12])
-        doc["id"] = entry_id
-        doc["timestamp"] = _normalize_timestamp(doc.get("timestamp"))
-        doc["created"] = datetime.fromtimestamp(base - index, tz=timezone.utc).isoformat()
-        lines.append(json.dumps({"index": {"_index": ES_LOGS_INDEX, "_id": entry_id}}))
-        lines.append(json.dumps(doc))
-    payload = ("\n".join(lines) + "\n").encode("utf-8")
-    _es_request(
-        "POST",
-        "/_bulk?refresh=true",
-        raw_body=payload,
-        content_type="application/x-ndjson",
-    )
+    ES.bulk_index(entries)
 
 
 def _merge_category(categories: list[str], candidate: str) -> bool:
@@ -601,13 +672,11 @@ def _merge_category(categories: list[str], candidate: str) -> bool:
 
 def _es_get_badges() -> list[str]:
     """Return distinct badge values from the logs index."""
-    _, data = _es_request(
-        "POST",
-        f"/{ES_LOGS_INDEX}/_search",
+    data = ES.search(
         {
             "size": 0,
             "aggs": {"badges": {"terms": {"field": "badge", "size": 1000}}},
-        },
+        }
     )
     buckets = data.get("aggregations", {}).get("badges", {}).get("buckets", [])
     return [str(bucket.get("key")) for bucket in buckets if bucket.get("key")]
@@ -871,7 +940,7 @@ def _search_entries_page(
         if include_meta:
             body["track_total_hits"] = True
             body["aggs"] = _LOG_SEARCH_AGGS
-        _, data = _es_request("POST", f"/{ES_LOGS_INDEX}/_search", body)
+        data = ES.search(body)
         if include_meta:
             meta_data = data
         return data
@@ -1088,15 +1157,13 @@ def _get_logs_version() -> str:
     else:
         generation = None
 
-    _, data = _es_request(
-        "POST",
-        f"/{ES_LOGS_INDEX}/_search",
+    data = ES.search(
         {
             "size": 0,
             "track_total_hits": True,
             "query": {"match_all": {}},
             "aggs": {"latest": {"max": {"field": "created"}}},
-        },
+        }
     )
     total = int(data.get("hits", {}).get("total", {}).get("value", 0))
     latest = data.get("aggregations", {}).get("latest", {}).get("value")
