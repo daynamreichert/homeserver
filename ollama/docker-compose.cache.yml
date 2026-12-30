@@ -1,0 +1,12 @@
+# Cache-enabled override: keeps Ollama reachable only inside proxy-net and lets
+# the cache proxy own host port 11434.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.cache.yml --profile cache up -d
+services:
+  ollama:
+    ports: !reset []
+
+  cache-proxy:
+    ports:
+      - "${OLLAMA_CACHE_BIND:-0.0.0.0}:${OLLAMA_CACHE_PORT:-11434}:8080"
