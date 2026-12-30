@@ -53,6 +53,12 @@
 
         <p id="results-summary" class="results-summary" aria-live="polite"></p>
 
+        <div id="load-status" class="load-status" role="status" aria-live="polite" aria-atomic="true">
+            <span id="load-spinner" class="spinner" aria-hidden="true" hidden></span>
+            <span id="load-message" class="load-message"></span>
+            <button type="button" id="retry-load" class="filter-pill retry-btn" hidden>Retry</button>
+        </div>
+
         <main id="log-list" class="log-list"></main>
 
         <nav id="pagination" class="pagination" aria-label="Log pagination"></nav>
