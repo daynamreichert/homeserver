@@ -34,6 +34,10 @@ PORT = int(os.environ.get("PORT", "8085"))
 MAX_ENTRIES = 10000
 DEFAULT_PAGE_SIZE = 10
 MAX_PAGE_SIZE = 100
+DEFAULT_SORT = "created"
+DEFAULT_ORDER = "desc"
+LOG_SORT_FIELDS = ("created", "badge", "author")
+LOG_SORT_ORDERS = ("asc", "desc")
 # Maximum Elasticsearch ``from`` offset. Deeper pages use keyset
 # pagination via ``search_after`` so Elasticsearch does not have to sort and
 # discard thousands of hits for every request.
@@ -846,7 +850,35 @@ def _build_log_search_query(
     return {"bool": bool_query}
 
 
-_LOG_SEARCH_SORT = [{"created": {"order": "desc"}}, {"id": {"order": "desc"}}]
+def _normalize_sort_order(sort: str = DEFAULT_SORT, order: str = DEFAULT_ORDER) -> tuple[str, str]:
+    """Normalize a sort/order pair, falling back to canonical defaults."""
+    sort_value = str(sort or DEFAULT_SORT).strip().lower()
+    order_value = str(order or DEFAULT_ORDER).strip().lower()
+    if sort_value not in LOG_SORT_FIELDS:
+        sort_value = DEFAULT_SORT
+    if order_value not in LOG_SORT_ORDERS:
+        order_value = DEFAULT_ORDER
+    return sort_value, order_value
+
+
+def _build_log_search_sort(
+    sort: str = DEFAULT_SORT, order: str = DEFAULT_ORDER
+) -> list[dict]:
+    """Build a deterministic Elasticsearch sort with id/created tie-breakers."""
+    sort_value, order_value = _normalize_sort_order(sort, order)
+    if sort_value == "created":
+        return [
+            {"created": {"order": order_value}},
+            {"id": {"order": order_value}},
+        ]
+    return [
+        {sort_value: {"order": order_value, "missing": "_last"}},
+        {"created": {"order": order_value, "missing": "_last"}},
+        {"id": {"order": order_value}},
+    ]
+
+
+_LOG_SEARCH_SORT = _build_log_search_sort()
 _LOG_SEARCH_AGGS = {
     "total_all": {
         "global": {},
@@ -855,17 +887,24 @@ _LOG_SEARCH_AGGS = {
 }
 
 
-def _anchor_cache_key(query: dict, page_size: int, offset: int) -> tuple:
+def _anchor_cache_key(query: dict, page_size: int, offset: int, sort_spec: list | None = None) -> tuple:
     """Build a cache key for a keyset anchor at an exact page offset."""
     with _CACHE_LOCK:
         generation = _CACHE_GENERATION
     query_token = json.dumps(query, sort_keys=True, separators=(",", ":"))
-    return (generation, query_token, page_size, offset)
+    sort_token = json.dumps(
+        sort_spec if sort_spec is not None else _LOG_SEARCH_SORT,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return (generation, query_token, sort_token, page_size, offset)
 
 
-def _get_cached_anchor(query: dict, page_size: int, offset: int) -> list | None:
+def _get_cached_anchor(
+    query: dict, page_size: int, offset: int, sort_spec: list | None = None
+) -> list | None:
     """Return the cached search_after anchor for offset, if still valid."""
-    key = _anchor_cache_key(query, page_size, offset)
+    key = _anchor_cache_key(query, page_size, offset, sort_spec)
     with _CACHE_LOCK:
         anchor = _ANCHOR_CACHE.get(key)
         if anchor is None:
@@ -874,11 +913,17 @@ def _get_cached_anchor(query: dict, page_size: int, offset: int) -> list | None:
         return list(anchor)
 
 
-def _cache_anchor(query: dict, page_size: int, offset: int, anchor: list | None) -> None:
+def _cache_anchor(
+    query: dict,
+    page_size: int,
+    offset: int,
+    anchor: list | None,
+    sort_spec: list | None = None,
+) -> None:
     """Remember the sort anchor that starts the page at offset."""
     if not isinstance(anchor, list) or not anchor:
         return
-    key = _anchor_cache_key(query, page_size, offset)
+    key = _anchor_cache_key(query, page_size, offset, sort_spec)
     with _CACHE_LOCK:
         _ANCHOR_CACHE[key] = list(anchor)
         _ANCHOR_CACHE.move_to_end(key)
@@ -886,12 +931,17 @@ def _cache_anchor(query: dict, page_size: int, offset: int, anchor: list | None)
             _ANCHOR_CACHE.popitem(last=False)
 
 
-def _hit_sort_values(hit: dict) -> list | None:
+def _hit_sort_values(hit: dict, sort_fields: list[str] | None = None) -> list | None:
     """Return a hit's sort values (or a source-based fallback for test doubles)."""
     sort_values = hit.get("sort")
     if isinstance(sort_values, list) and sort_values:
         return list(sort_values)
     source = hit.get("_source") or {}
+    if sort_fields:
+        return [
+            (source.get("id") or hit.get("_id")) if field == "id" else source.get(field)
+            for field in sort_fields
+        ]
     if source.get("created") is not None or source.get("id") is not None:
         return [source.get("created"), source.get("id") or hit.get("_id")]
     return None
@@ -917,9 +967,14 @@ def _search_entries_page(
     date_to: str,
     search: str = "",
     prompt_id: str = "",
+    sort: str = DEFAULT_SORT,
+    order: str = DEFAULT_ORDER,
 ) -> tuple[list[dict], dict]:
     """Run a filtered paginated search using capped ``from`` plus ``search_after``."""
     query = _build_log_search_query(includes, excludes, date_from, date_to, search, prompt_id)
+    sort_value, order_value = _normalize_sort_order(sort, order)
+    sort_spec = _build_log_search_sort(sort_value, order_value)
+    sort_fields = [next(iter(entry.items()))[0] for entry in sort_spec]
     requested_page = max(int(page), 1)
     page_size = max(int(page_size), 1)
     offset_limit = MAX_FROM_RESULTS
@@ -931,7 +986,7 @@ def _search_entries_page(
         body: dict = {
             "size": page_size,
             "query": query,
-            "sort": _LOG_SEARCH_SORT,
+            "sort": sort_spec,
         }
         if anchor is not None:
             body["search_after"] = anchor
@@ -947,10 +1002,16 @@ def _search_entries_page(
 
     def remember_page(offset: int, data: dict, used_anchor: list | None = None) -> None:
         if used_anchor is not None:
-            _cache_anchor(query, page_size, offset, used_anchor)
+            _cache_anchor(query, page_size, offset, used_anchor, sort_spec)
         hits = data.get("hits", {}).get("hits", [])
         if hits:
-            _cache_anchor(query, page_size, offset + page_size, _hit_sort_values(hits[-1]))
+            _cache_anchor(
+                query,
+                page_size,
+                offset + page_size,
+                _hit_sort_values(hits[-1], sort_fields),
+                sort_spec,
+            )
 
     def empty_data() -> dict:
         return {"hits": {"hits": []}}
@@ -961,7 +1022,7 @@ def _search_entries_page(
             hits = current_data.get("hits", {}).get("hits", [])
             if not hits:
                 return empty_data()
-            anchor = _hit_sort_values(hits[-1])
+            anchor = _hit_sort_values(hits[-1], sort_fields)
             if anchor is None:
                 return empty_data()
             current_page += 1
@@ -974,7 +1035,7 @@ def _search_entries_page(
         """Load one exact page directly (<= cap) or via cached/keyset anchors."""
         offset = (page_number - 1) * page_size
         if offset > offset_limit:
-            cached = _get_cached_anchor(query, page_size, offset)
+            cached = _get_cached_anchor(query, page_size, offset, sort_spec)
             if cached is not None:
                 data = run_search(anchor=cached, include_meta=include_meta)
                 remember_page(offset, data, cached)
@@ -996,7 +1057,7 @@ def _search_entries_page(
 
     requested_offset = (requested_page - 1) * page_size
     cached_requested = (
-        _get_cached_anchor(query, page_size, requested_offset)
+        _get_cached_anchor(query, page_size, requested_offset, sort_spec)
         if requested_offset > offset_limit else None
     )
     if requested_offset <= offset_limit or cached_requested is not None:
@@ -1050,14 +1111,26 @@ def _build_logs_payload(
     date_to: str = "",
     search: str = "",
     prompt_id: str = "",
+    sort: str = DEFAULT_SORT,
+    order: str = DEFAULT_ORDER,
 ) -> dict:
     """Build a paginated, filtered /api/logs response payload using Elasticsearch."""
     includes = _normalize_categories(include_categories)
     excludes = _normalize_categories(exclude_categories)
     search = str(search or "").strip()[:200]
     prompt_id = str(prompt_id or "").strip()[:64]
+    sort_value, order_value = _normalize_sort_order(sort, order)
     page_entries, pagination = _search_entries_page(
-        page, page_size, includes, excludes, date_from, date_to, search, prompt_id
+        page,
+        page_size,
+        includes,
+        excludes,
+        date_from,
+        date_to,
+        search,
+        prompt_id,
+        sort_value,
+        order_value,
     )
     return {
         "entries": _serialize_entries(page_entries),
@@ -1071,6 +1144,8 @@ def _build_logs_payload(
             "date_to": date_to,
             "search": search,
             "prompt_id": prompt_id,
+            "sort": sort_value,
+            "order": order_value,
         },
     }
 
@@ -1400,6 +1475,25 @@ class LogRequestHandler(BaseHTTPRequestHandler):
         search = (first("q", "") or first("search", "")).strip()[:200]
         prompt_id = first("prompt_id", "").strip()[:64]
 
+        sort = (first("sort", DEFAULT_SORT) or DEFAULT_SORT).strip().lower()
+        if sort not in LOG_SORT_FIELDS:
+            self._send_json(
+                400,
+                {
+                    "error": "Invalid 'sort' parameter; expected one of: "
+                    + ", ".join(LOG_SORT_FIELDS)
+                    + "."
+                },
+            )
+            return None
+        order = (first("order", DEFAULT_ORDER) or DEFAULT_ORDER).strip().lower()
+        if order not in LOG_SORT_ORDERS:
+            self._send_json(
+                400,
+                {"error": "Invalid 'order' parameter; expected 'asc' or 'desc'."},
+            )
+            return None
+
         return {
             "page": page,
             "page_size": page_size,
@@ -1409,6 +1503,8 @@ class LogRequestHandler(BaseHTTPRequestHandler):
             "date_to": date_to,
             "search": search,
             "prompt_id": prompt_id,
+            "sort": sort,
+            "order": order,
         }
 
     def do_GET(self) -> None:
@@ -1447,6 +1543,8 @@ class LogRequestHandler(BaseHTTPRequestHandler):
                     date_to=params["date_to"],
                     search=params["search"],
                     prompt_id=params["prompt_id"],
+                    sort=params["sort"],
+                    order=params["order"],
                 )
             except ElasticsearchError as exc:
                 self._send_json(500, {"error": str(exc)})

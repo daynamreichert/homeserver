@@ -524,6 +524,8 @@ class PagingTests(ServerTestCase):
                 "date_to": "2026-01-01",
                 "search": "Message",
                 "prompt_id": "",
+                "sort": "created",
+                "order": "desc",
             },
         )
         self.assertIn("message_html", payload["entries"][0])
@@ -611,6 +613,108 @@ class PagingTests(ServerTestCase):
         # One capped direct fetch learns total and already lands on clamped page 3.
         self.assertEqual(len(search_requests), 1)
         self.assertEqual(search_requests[0]["body"]["from"], 10)
+
+    def test_created_sort_supports_ascending_order(self) -> None:
+        self.seed_sample_logs(5)
+        entries, _ = server._search_entries_page(
+            1, 5, [], [], "", "", sort="created", order="asc"
+        )
+        self.assertEqual([e["id"] for e in entries], ["e000", "e001", "e002", "e003", "e004"])
+        body = self.fake.requests_to("POST", "/_search")[-1]["body"]
+        self.assertEqual(
+            body["sort"],
+            [
+                {"created": {"order": "asc"}},
+                {"id": {"order": "asc"}},
+            ],
+        )
+
+    def test_badge_and_author_sorts_support_both_orders(self) -> None:
+        base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        docs = {}
+        rows = [
+            ("a", "Test", "zoe"),
+            ("b", "Incident", "amy"),
+            ("c", "Note", "mike"),
+        ]
+        for i, (entry_id, badge, author) in enumerate(rows):
+            created = base + timedelta(seconds=i)
+            docs[entry_id] = {
+                "id": entry_id,
+                "timestamp": created.isoformat(timespec="seconds"),
+                "badge": badge,
+                "author": author,
+                "title": f"Title {entry_id}",
+                "message": f"Message {entry_id}",
+                "created": created.isoformat(),
+            }
+        self.fake.seed_logs(docs)
+        self.fake.seed_meta(["Test", "Incident", "Note"])
+
+        badge_asc, _ = server._search_entries_page(
+            1, 10, [], [], "", "", sort="badge", order="asc"
+        )
+        self.assertEqual([e["id"] for e in badge_asc], ["b", "c", "a"])
+        badge_desc, _ = server._search_entries_page(
+            1, 10, [], [], "", "", sort="badge", order="desc"
+        )
+        self.assertEqual([e["id"] for e in badge_desc], ["a", "c", "b"])
+
+        author_asc, _ = server._search_entries_page(
+            1, 10, [], [], "", "", sort="author", order="asc"
+        )
+        self.assertEqual([e["id"] for e in author_asc], ["b", "c", "a"])
+        author_desc, _ = server._search_entries_page(
+            1, 10, [], [], "", "", sort="author", order="desc"
+        )
+        self.assertEqual([e["id"] for e in author_desc], ["a", "c", "b"])
+
+        body = self.fake.requests_to("POST", "/_search")[-1]["body"]
+        self.assertEqual(
+            body["sort"],
+            [
+                {"author": {"order": "desc", "missing": "_last"}},
+                {"created": {"order": "desc", "missing": "_last"}},
+                {"id": {"order": "desc"}},
+            ],
+        )
+
+    def test_sort_anchor_cache_is_separated_by_sort_spec(self) -> None:
+        self.seed_sample_logs(25)
+        with mock.patch.object(server, "MAX_FROM_RESULTS", 10):
+            desc_entries, _ = server._search_entries_page(4, 5, [], [], "", "")
+            asc_entries, _ = server._search_entries_page(
+                4, 5, [], [], "", "", sort="created", order="asc"
+            )
+        self.assertEqual([e["id"] for e in desc_entries], ["e009", "e008", "e007", "e006", "e005"])
+        self.assertEqual([e["id"] for e in asc_entries], ["e015", "e016", "e017", "e018", "e019"])
+
+    def test_logs_endpoint_passes_sort_and_order(self) -> None:
+        self.seed_sample_logs(5)
+        handler = HandlerHarness(
+            path="/api/logs?page=1&page_size=5&sort=author&order=asc",
+            method="GET",
+            client_address=("127.0.0.1", 1234),
+        )
+        handler.do_GET()
+        self.assertEqual(handler.status_code, 200)
+        payload = handler.json()
+        self.assertEqual(payload["filters"]["sort"], "author")
+        self.assertEqual(payload["filters"]["order"], "asc")
+        self.assertEqual([e["id"] for e in payload["entries"]], ["e000", "e001", "e002", "e003", "e004"])
+
+    def test_logs_endpoint_rejects_invalid_sort_and_order(self) -> None:
+        self.seed_sample_logs(2)
+        for query in ("sort=title", "sort=bogus&order=asc", "order=sideways"):
+            with self.subTest(query=query):
+                handler = HandlerHarness(
+                    path=f"/api/logs?{query}",
+                    method="GET",
+                    client_address=("127.0.0.1", 1234),
+                )
+                handler.do_GET()
+                self.assertEqual(handler.status_code, 400)
+                self.assertIn("error", handler.json())
 
 
 class InsertAndDeleteTests(ServerTestCase):

@@ -85,6 +85,7 @@ Source is TypeScript + Vite and outputs **single-file HTML** pages into `web/dis
 - `index.html` — Dashboard linking homelab services.
 - `log.html` — Log viewer:
   - Lists log entries from `/api/logs` with pagination (`page`, `page_size`).
+  - Sort controls for field (`sort`: date, category/badge, or author) and order (`order`: ascending or descending), persisted in the URL.
   - Category include/exclude filter pills (`include`, `exclude`).
   - Date range filters (`from`, `to`, inclusive `YYYY-MM-DD`).
   - Text search input (`q`, debounced 300 ms) across title, message, author, badge, timestamp.
@@ -131,17 +132,18 @@ Elasticsearch is the primary store; JSON files are legacy migration input only.
   - Category filters: case-insensitive `term` clauses on `badge`.
   - Date filters: `range` on `timestamp`, `gte` start and `lt` next day after `to`.
   - Text search: `multi_match` over `title^2`, `message`, `author`, `badge`, `timestamp` (`cross_fields`, `AND`).
-  - Direct `from`/`size` pagination is capped at `MAX_FROM_RESULTS` (env `LOG_MAX_FROM_RESULTS`, default 1000). Deeper pages use keyset `search_after` pagination with a deterministic `(created, id)` descending sort; page anchors are cached per read generation so sequential paging does one `search_after` query per page.
+  - Direct `from`/`size` pagination is capped at `MAX_FROM_RESULTS` (env `LOG_MAX_FROM_RESULTS`, default 1000). Deeper pages use keyset `search_after` pagination with a deterministic sort (`created`/`id` by default, or the requested `sort`/`order`, with missing values last); page anchors are cached per read generation, query, and sort spec so sequential paging does one `search_after` query per page.
   - `track_total_hits` and out-of-range page clamping to the last valid page are preserved.
   - `total_all` comes from a `global` agg with `value_count` on `id`.
   - Categories refresh from a `terms` aggregation on `badge`.
 
 ### HTTP Endpoints
 
-- `GET /api/logs?page=&page_size=&include=&exclude=&from=&to=&q=&prompt_id=`
+- `GET /api/logs?page=&page_size=&include=&exclude=&from=&to=&q=&prompt_id=&sort=&order=`
   - Returns `{entries, categories, version, pagination, filters}`.
-  - `page_size` 1..100 (default 10); invalid dates/page params return 400.
+  - `page_size` 1..100 (default 10); invalid dates/page/sort/order params return 400.
   - `prompt_id` filters to entries linked to a prompt ID such as `P3`; `q=P3` also text-matches the field.
+  - `sort` is one of `created` (default), `badge`, `author`; `order` is `asc` or `desc` (default `desc`). Sorting uses deterministic `id`/`created` tie-breakers and is included in the pagination anchor cache key.
   - Each entry includes `message_html` rendered from Markdown.
 - `POST /api/logs` JSON `{title, message, badge|category, author, prompt_id?}`
   - Creates entry, returns 201 with default paginated payload plus created `entry`.
