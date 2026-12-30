@@ -16,6 +16,10 @@ const filtersEl = byId<HTMLElement>('category-filters');
 const dateFromEl = byId<HTMLInputElement>('filter-date-from');
 const dateToEl = byId<HTMLInputElement>('filter-date-to');
 const clearDatesBtn = byId<HTMLButtonElement>('clear-date-filters');
+const dateErrorEl = byId<HTMLElement>('date-filter-error');
+const datePresetBtns = Array.from(
+  document.querySelectorAll<HTMLButtonElement>('.date-preset-btn'),
+);
 const searchEl = byId<HTMLInputElement>('filter-search');
 const clearSearchBtn = byId<HTMLButtonElement>('clear-search');
 const downloadCsvBtn = byId<HTMLButtonElement>('download-csv');
@@ -39,11 +43,13 @@ let dateFrom = initialQueryState.dateFrom;
 let dateTo = initialQueryState.dateTo;
 let searchQuery = initialQueryState.searchQuery;
 let searchTimer: number | undefined;
+let dateTimer: number | undefined;
 let currentPage = initialQueryState.currentPage;
 let pageSize = initialQueryState.pageSize;
 dateFromEl.value = dateFrom;
 dateToEl.value = dateTo;
 searchEl.value = searchQuery;
+updateDatePresetStates();
 let pagination: Pagination = { page: 1, page_size: 10, total: 0, total_pages: 0, total_all: 0 };
 let currentVersion = '';
 let isCheckingUpdates = false;
@@ -157,6 +163,8 @@ function applyQueryState(state: LogQueryState): void {
   dateFromEl.value = dateFrom;
   dateToEl.value = dateTo;
   searchEl.value = searchQuery;
+  setDateFilterError('');
+  updateDatePresetStates();
   if (allCategories.length > 0) {
     renderFilters(allCategories);
   }
@@ -311,6 +319,9 @@ function syncControlDisabledState(): void {
   dateFromEl.disabled = disabled;
   dateToEl.disabled = disabled;
   clearDatesBtn.disabled = disabled;
+  for (const btn of datePresetBtns) {
+    btn.disabled = disabled;
+  }
   retryLoadBtn.disabled = disabled;
   downloadCsvBtn.disabled = disabled || isDownloadingCsv;
 
@@ -785,20 +796,105 @@ function renderEntries(entries: LogEntry[], pg: Pagination | undefined): void {
   renderPagination(pg);
 }
 
-function onDateFilterChange(): void {
-  dateFrom = dateFromEl.value || '';
-  dateTo = dateToEl.value || '';
+type DatePreset = 'today' | 'last7' | 'last30' | 'this-month';
+
+function presetDateRange(preset: DatePreset, now = new Date()): { from: string; to: string } {
+  const today = localDayKey(now);
+  if (preset === 'today') {
+    return { from: today, to: today };
+  }
+  if (preset === 'this-month') {
+    const first = new Date(now.getFullYear(), now.getMonth(), 1);
+    return { from: localDayKey(first), to: today };
+  }
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  start.setDate(start.getDate() - (preset === 'last7' ? 6 : 29));
+  return { from: localDayKey(start), to: today };
+}
+
+function setDateFilterError(message: string): void {
+  if (message) {
+    dateErrorEl.textContent = message;
+    dateErrorEl.hidden = false;
+    dateFromEl.setAttribute('aria-invalid', 'true');
+    dateToEl.setAttribute('aria-invalid', 'true');
+  } else {
+    dateErrorEl.textContent = '';
+    dateErrorEl.hidden = true;
+    dateFromEl.removeAttribute('aria-invalid');
+    dateToEl.removeAttribute('aria-invalid');
+  }
+}
+
+function updateDatePresetStates(): void {
+  const now = new Date();
+  for (const btn of datePresetBtns) {
+    const preset = btn.dataset.datePreset as DatePreset | undefined;
+    if (!preset) continue;
+    const range = presetDateRange(preset, now);
+    const active = dateFrom === range.from && dateTo === range.to;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  }
+}
+
+function clearDateTimer(): void {
+  if (dateTimer !== undefined) {
+    window.clearTimeout(dateTimer);
+    dateTimer = undefined;
+  }
+}
+
+function commitDateFilter(): void {
+  const nextFrom = dateFromEl.value || '';
+  const nextTo = dateToEl.value || '';
+  if (nextFrom && nextTo && nextFrom > nextTo) {
+    setDateFilterError('"From" date must be on or before the "To" date.');
+    updateDatePresetStates();
+    return;
+  }
+  setDateFilterError('');
+  dateFrom = nextFrom;
+  dateTo = nextTo;
   currentPage = 1;
+  updateDatePresetStates();
   updateUrl('push');
   void loadEntries();
 }
 
+function scheduleDateFilter(): void {
+  clearDateTimer();
+  dateTimer = window.setTimeout(() => {
+    dateTimer = undefined;
+    commitDateFilter();
+  }, 300);
+}
+
+function onDateFilterChange(): void {
+  clearDateTimer();
+  commitDateFilter();
+}
+
+dateFromEl.addEventListener('input', scheduleDateFilter);
+dateToEl.addEventListener('input', scheduleDateFilter);
 dateFromEl.addEventListener('change', onDateFilterChange);
 dateToEl.addEventListener('change', onDateFilterChange);
+for (const btn of datePresetBtns) {
+  btn.addEventListener('click', () => {
+    const preset = btn.dataset.datePreset as DatePreset | undefined;
+    if (!preset) return;
+    const range = presetDateRange(preset);
+    dateFromEl.value = range.from;
+    dateToEl.value = range.to;
+    clearDateTimer();
+    commitDateFilter();
+  });
+}
 clearDatesBtn.addEventListener('click', () => {
   dateFromEl.value = '';
   dateToEl.value = '';
-  onDateFilterChange();
+  clearDateTimer();
+  commitDateFilter();
 });
 
 function scheduleSearch(): void {
@@ -1040,6 +1136,7 @@ window.addEventListener('popstate', () => {
     window.clearTimeout(searchTimer);
     searchTimer = undefined;
   }
+  clearDateTimer();
   applyQueryState(readQueryStateFromUrl());
   void loadEntries();
 });

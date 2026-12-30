@@ -594,6 +594,20 @@ select:disabled {
 
 .date-filter-bar {
     display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.5rem;
+}
+
+.date-preset-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+.date-field-row {
+    display: flex;
     align-items: flex-end;
     flex-wrap: wrap;
     gap: 0.5rem;
@@ -615,6 +629,15 @@ select:disabled {
 
 .date-clear-btn {
     align-self: flex-end;
+}
+
+.date-filter-error {
+    font-size: 0.75rem;
+    color: var(--danger);
+}
+
+.date-filter-error[hidden] {
+    display: none;
 }
 
 .results-actions {

@@ -40,15 +40,24 @@
                 Badge colors match their categories.
             </p>
             <div class="date-filter-bar" aria-label="Filter logs by date">
-                <div class="date-field">
-                    <label for="filter-date-from">From</label>
-                    <input id="filter-date-from" type="date">
+                <div class="date-preset-bar" role="group" aria-label="Date range presets">
+                    <button type="button" class="filter-pill date-preset-btn" data-date-preset="today" aria-pressed="false">Today</button>
+                    <button type="button" class="filter-pill date-preset-btn" data-date-preset="last7" aria-pressed="false">Last 7 days</button>
+                    <button type="button" class="filter-pill date-preset-btn" data-date-preset="last30" aria-pressed="false">Last 30 days</button>
+                    <button type="button" class="filter-pill date-preset-btn" data-date-preset="this-month" aria-pressed="false">This month</button>
                 </div>
-                <div class="date-field">
-                    <label for="filter-date-to">To</label>
-                    <input id="filter-date-to" type="date">
+                <div class="date-field-row">
+                    <div class="date-field">
+                        <label for="filter-date-from">From</label>
+                        <input id="filter-date-from" type="date" aria-describedby="date-filter-error">
+                    </div>
+                    <div class="date-field">
+                        <label for="filter-date-to">To</label>
+                        <input id="filter-date-to" type="date" aria-describedby="date-filter-error">
+                    </div>
+                    <button type="button" id="clear-date-filters" class="filter-pill date-clear-btn">Clear dates</button>
                 </div>
-                <button type="button" id="clear-date-filters" class="filter-pill date-clear-btn">Clear dates</button>
+                <p id="date-filter-error" class="date-filter-error" role="alert" hidden></p>
             </div>
             <div class="results-actions">
                 <span id="action-status" class="status-text" aria-live="polite"></span>
