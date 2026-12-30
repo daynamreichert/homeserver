@@ -23,6 +23,77 @@ services:
     networks:
       - proxy-net
 
+  # Optional cache layer. Off by default; start with the `cache` profile and
+  # the docker-compose.cache.yml override (see ollama/README.md).
+  redis:
+    image: redis:7-alpine
+    container_name: ollama-redis
+    profiles: ["cache"]
+    command: ["/bin/sh", "/usr/local/bin/redis-entrypoint.sh"]
+    volumes:
+      - ./cache-proxy/redis-entrypoint.sh:/usr/local/bin/redis-entrypoint.sh:ro
+    environment:
+      - REDIS_MAXMEMORY=${OLLAMA_CACHE_REDIS_MAXMEMORY:-64mb}
+      - REDIS_REQUIREPASS=${OLLAMA_CACHE_REDIS_PASSWORD:-}
+      - REDISCLI_AUTH=${OLLAMA_CACHE_REDIS_PASSWORD:-}
+    mem_limit: "${OLLAMA_CACHE_REDIS_MEM_LIMIT:-96m}"
+    restart: unless-stopped
+    networks:
+      - proxy-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  cache-proxy:
+    image: python:3.12-alpine
+    container_name: ollama-cache-proxy
+    profiles: ["cache"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["python", "-u", "/app/proxy.py"]
+    volumes:
+      - ./cache-proxy/proxy.py:/app/proxy.py:ro
+    environment:
+      - OLLAMA_CACHE_ENABLE=${OLLAMA_CACHE_ENABLE:-0}
+      - OLLAMA_UPSTREAM_URL=http://ollama:11434
+      - OLLAMA_CACHE_LISTEN_HOST=0.0.0.0
+      - OLLAMA_CACHE_LISTEN_PORT=8080
+      - OLLAMA_CACHE_REDIS_URL=redis://redis:6379/0
+      - OLLAMA_CACHE_REDIS_PASSWORD=${OLLAMA_CACHE_REDIS_PASSWORD:-}
+      - OLLAMA_CACHE_MODES=${OLLAMA_CACHE_MODES:-exact,semantic}
+      - OLLAMA_CACHE_TTL_SECONDS=${OLLAMA_CACHE_TTL_SECONDS:-3600}
+      - OLLAMA_CACHE_MAX_ENTRIES=${OLLAMA_CACHE_MAX_ENTRIES:-256}
+      - OLLAMA_CACHE_SEMANTIC_THRESHOLD=${OLLAMA_CACHE_SEMANTIC_THRESHOLD:-0.92}
+      - OLLAMA_CACHE_EMBED_DIM=${OLLAMA_CACHE_EMBED_DIM:-256}
+      - OLLAMA_CACHE_REQUIRE_DETERMINISTIC=${OLLAMA_CACHE_REQUIRE_DETERMINISTIC:-1}
+      - OLLAMA_CACHE_ALLOW_NON_DETERMINISTIC=${OLLAMA_CACHE_ALLOW_NON_DETERMINISTIC:-0}
+      - OLLAMA_CACHE_DETERMINISTIC_MAX_TEMP=${OLLAMA_CACHE_DETERMINISTIC_MAX_TEMP:-0.05}
+      - OLLAMA_CACHE_MAX_PROMPT_CHARS=${OLLAMA_CACHE_MAX_PROMPT_CHARS:-32000}
+      - OLLAMA_CACHE_MAX_RESPONSE_BYTES=${OLLAMA_CACHE_MAX_RESPONSE_BYTES:-524288}
+      - OLLAMA_CACHE_ROUTES=${OLLAMA_CACHE_ROUTES:-/api/chat,/api/generate,/v1/chat/completions}
+      - OLLAMA_CACHE_MODELS=${OLLAMA_CACHE_MODELS:-}
+      - OLLAMA_CACHE_QUIET=${OLLAMA_CACHE_QUIET:-0}
+    mem_limit: "${OLLAMA_CACHE_PROXY_MEM_LIMIT:-96m}"
+    ports:
+      - "${OLLAMA_CACHE_BIND:-0.0.0.0}:${OLLAMA_CACHE_PORT:-11434}:8080"
+    restart: unless-stopped
+    networks:
+      - proxy-net
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
 networks:
   default:
   proxy-net:
