@@ -6,6 +6,7 @@ export interface LogEntry {
   title?: string;
   message?: string;
   message_html?: string;
+  prompt_id?: string;
 }
 
 export interface Pagination {
@@ -29,6 +30,7 @@ export interface LogQueryState {
   dateFrom: string;
   dateTo: string;
   searchQuery: string;
+  promptId: string;
   currentPage: number;
   pageSize: number;
 }
