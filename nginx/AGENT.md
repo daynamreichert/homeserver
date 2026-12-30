@@ -116,7 +116,7 @@ The build writes `web/dist/index.html`, `web/dist/log.html` and `web/dist/deploy
 
 ## Log API (`log-api/server.py`)
 
-Pure Python 3 stdlib server (`ThreadingHTTPServer`) exposing port `8085`. Access is restricted to private/loopback/link-local client and forwarded IPs, and forwarded headers are only honored when the immediate peer is in `TRUSTED_PROXY_IPS`. When `LOG_WRITE_TOKEN` is set, write requests (`POST`/`DELETE`) also require a matching `X-Api-Key` header (constant-time comparison); reads remain unauthenticated beyond the local-network check. Uses a process-wide `threading.Lock` around storage operations.
+Pure Python 3 stdlib server (`ThreadingHTTPServer`) exposing port `8085`. Access is restricted to private/loopback/link-local client and forwarded IPs, and forwarded headers are only honored when the immediate peer is in `TRUSTED_PROXY_IPS`. When `LOG_WRITE_TOKEN` is set, write requests (`POST`/`DELETE`) also require a matching `X-Api-Key` header (constant-time comparison); reads remain unauthenticated beyond the local-network check. Uses a process-wide `threading.Lock` around storage operations. Elasticsearch HTTP calls go through `ElasticsearchTransport`; `set_es_transport()` swaps in a fake transport for tests (pass `None` to restore live urllib HTTP).
 
 ### Storage / Elasticsearch
 
@@ -172,7 +172,10 @@ Elasticsearch is the primary store; JSON files are legacy migration input only.
 
 ```bash
 # Python syntax
-python3 -m py_compile log-api/server.py
+python3 -m py_compile log-api/server.py log-api/md.py
+
+# Unit tests (stdlib unittest, fake Elasticsearch transport)
+python3 -m unittest discover -s log-api/tests -v
 
 # The server installs SIGTERM/SIGINT handlers that stop accepting requests,
 # wait for in-flight handlers to finish, and close the listening socket.

@@ -337,6 +337,47 @@ class ElasticsearchError(RuntimeError):
     """Raised when an Elasticsearch request fails."""
 
 
+class ElasticsearchTransport:
+    """HTTP transport used for Elasticsearch requests; replaceable in tests."""
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        data: bytes | None = None,
+        headers: dict | None = None,
+        timeout: float = 15,
+    ) -> tuple[int, bytes]:
+        """Perform one request against ELASTICSEARCH_URL and return (status, raw)."""
+        req = urllib.request.Request(ELASTICSEARCH_URL + path, data=data, method=method)
+        for name, value in (headers or {}).items():
+            req.add_header(name, value)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read()
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise ElasticsearchError(
+                f"Elasticsearch {method} {path} request failed: {exc}"
+            ) from exc
+
+
+_DEFAULT_ES_TRANSPORT = ElasticsearchTransport()
+_ES_TRANSPORT = None
+
+
+def set_es_transport(transport) -> None:
+    """Install an Elasticsearch transport (pass None to restore live HTTP)."""
+    global _ES_TRANSPORT
+    _ES_TRANSPORT = transport
+
+
+def get_es_transport():
+    """Return the active Elasticsearch transport."""
+    return _ES_TRANSPORT if _ES_TRANSPORT is not None else _DEFAULT_ES_TRANSPORT
+
+
 def _es_request(
     method: str,
     path: str,
@@ -350,27 +391,36 @@ def _es_request(
     data = raw_body
     if data is None and body is not None:
         data = json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(ELASTICSEARCH_URL + path, data=data, method=method)
+    headers: dict[str, str] = {}
     if data is not None:
-        req.add_header("Content-Type", content_type)
+        headers["Content-Type"] = content_type
+    transport = get_es_transport()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            parsed = json.loads(raw.decode("utf-8")) if raw else {}
-            return resp.status, parsed
-    except urllib.error.HTTPError as exc:
-        raw = exc.read()
-        if exc.code in ignore_statuses:
-            try:
-                parsed = json.loads(raw.decode("utf-8")) if raw else {}
-            except json.JSONDecodeError:
-                parsed = {}
-            return exc.code, parsed
-        raise ElasticsearchError(
-            f"Elasticsearch {method} {path} failed ({exc.code}): {raw[:300]!r}"
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        status, raw = transport.request(
+            method, path, data=data, headers=headers, timeout=timeout
+        )
+    except ElasticsearchError:
+        raise
+    except (TimeoutError, OSError) as exc:
         raise ElasticsearchError(f"Elasticsearch {method} {path} failed: {exc}") from exc
+
+    try:
+        parsed = json.loads(raw.decode("utf-8")) if raw else {}
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if status in ignore_statuses:
+            parsed = {}
+        elif not (200 <= status < 300):
+            raise ElasticsearchError(
+                f"Elasticsearch {method} {path} failed ({status}): {raw[:300]!r}"
+            ) from exc
+        else:
+            raise ElasticsearchError(f"Elasticsearch {method} {path} failed: {exc}") from exc
+
+    if not (200 <= status < 300) and status not in ignore_statuses:
+        raise ElasticsearchError(
+            f"Elasticsearch {method} {path} failed ({status}): {raw[:300]!r}"
+        )
+    return status, parsed
 
 
 def _es_ping(timeout: float = 5) -> bool:
