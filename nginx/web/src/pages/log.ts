@@ -22,6 +22,8 @@ const datePresetBtns = Array.from(
 );
 const searchEl = byId<HTMLInputElement>('filter-search');
 const clearSearchBtn = byId<HTMLButtonElement>('clear-search');
+const promptIdEl = byId<HTMLInputElement>('filter-prompt-id');
+const clearPromptIdBtn = byId<HTMLButtonElement>('clear-prompt-id');
 const downloadCsvBtn = byId<HTMLButtonElement>('download-csv');
 const summaryEl = byId<HTMLElement>('results-summary');
 const paginationEl = byId<HTMLElement>('pagination');
@@ -42,13 +44,16 @@ let excludedCategories: string[] = [...initialQueryState.excludedCategories];
 let dateFrom = initialQueryState.dateFrom;
 let dateTo = initialQueryState.dateTo;
 let searchQuery = initialQueryState.searchQuery;
+let promptId = initialQueryState.promptId;
 let searchTimer: number | undefined;
+let promptTimer: number | undefined;
 let dateTimer: number | undefined;
 let currentPage = initialQueryState.currentPage;
 let pageSize = initialQueryState.pageSize;
 dateFromEl.value = dateFrom;
 dateToEl.value = dateTo;
 searchEl.value = searchQuery;
+promptIdEl.value = promptId;
 updateDatePresetStates();
 let pagination: Pagination = { page: 1, page_size: 10, total: 0, total_pages: 0, total_all: 0 };
 let currentVersion = '';
@@ -97,6 +102,10 @@ function parsePositiveInt(value: string | null, fallback: number): number {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function parsePromptId(value: string | null): string {
+  return (value || '').trim().slice(0, 64);
+}
+
 function readQueryStateFromUrl(): LogQueryState {
   const params = new URLSearchParams(window.location.search);
   const included = uniqueCategories(params.getAll('include'));
@@ -111,6 +120,7 @@ function readQueryStateFromUrl(): LogQueryState {
     dateFrom: parseDateParam(params.get('from')),
     dateTo: parseDateParam(params.get('to')),
     searchQuery: (params.get('q') || '').trim(),
+    promptId: parsePromptId(params.get('prompt_id')),
     currentPage: parsePositiveInt(params.get('page'), 1),
     pageSize: pageSizeOptions.includes(parsedPageSize) ? parsedPageSize : defaultPageSize,
   };
@@ -123,6 +133,7 @@ function getQueryState(): LogQueryState {
     dateFrom,
     dateTo,
     searchQuery,
+    promptId,
     currentPage,
     pageSize,
   };
@@ -135,6 +146,7 @@ function serializeQueryState(state: LogQueryState): string {
   if (state.dateFrom) params.set('from', state.dateFrom);
   if (state.dateTo) params.set('to', state.dateTo);
   if (state.searchQuery) params.set('q', state.searchQuery);
+  if (state.promptId) params.set('prompt_id', state.promptId);
   params.set('page', String(state.currentPage));
   params.set('page_size', String(state.pageSize));
   return params.toString();
@@ -158,11 +170,13 @@ function applyQueryState(state: LogQueryState): void {
   dateFrom = state.dateFrom;
   dateTo = state.dateTo;
   searchQuery = state.searchQuery;
+  promptId = state.promptId;
   currentPage = state.currentPage;
   pageSize = state.pageSize;
   dateFromEl.value = dateFrom;
   dateToEl.value = dateTo;
   searchEl.value = searchQuery;
+  promptIdEl.value = promptId;
   setDateFilterError('');
   updateDatePresetStates();
   if (allCategories.length > 0) {
@@ -316,6 +330,8 @@ function syncControlDisabledState(): void {
   const disabled = isLoading;
   searchEl.disabled = disabled;
   clearSearchBtn.disabled = disabled;
+  promptIdEl.disabled = disabled;
+  clearPromptIdBtn.disabled = disabled;
   dateFromEl.disabled = disabled;
   dateToEl.disabled = disabled;
   clearDatesBtn.disabled = disabled;
@@ -641,6 +657,27 @@ function createEntryCard(entry: LogEntry, nowMs: number): HTMLElement {
     metaLeft.appendChild(authorSpan);
   }
 
+  if (entry.prompt_id) {
+    const pid = entry.prompt_id;
+    const promptChip = document.createElement('button');
+    promptChip.type = 'button';
+    promptChip.className = 'prompt-id-chip';
+    promptChip.textContent = pid;
+    promptChip.title = `Filter logs by prompt ID ${pid}`;
+    promptChip.setAttribute('aria-label', `Filter logs by prompt ID ${pid}`);
+    promptChip.disabled = isLoading;
+    promptChip.addEventListener('click', () => {
+      if (isLoading) return;
+      clearPromptTimer();
+      promptId = pid;
+      promptIdEl.value = pid;
+      currentPage = 1;
+      updateUrl('push');
+      void loadEntries();
+    });
+    metaLeft.appendChild(promptChip);
+  }
+
   const metaRight = document.createElement('div');
   metaRight.className = 'log-meta-right';
 
@@ -804,7 +841,7 @@ function renderEntries(entries: LogEntry[], pg: Pagination | undefined): void {
   const totalAll = pg && typeof pg.total_all === 'number' ? pg.total_all : entries.length;
   const page = pg && pg.page ? pg.page : 1;
   const size = pg && pg.page_size ? pg.page_size : pageSize;
-  const hasFilters = Boolean(hasCategoryFilter() || dateFrom || dateTo || searchQuery);
+  const hasFilters = Boolean(hasCategoryFilter() || dateFrom || dateTo || searchQuery || promptId);
 
   if (totalCount === 0) {
     summaryEl.textContent = totalAll === 0
@@ -987,12 +1024,53 @@ clearSearchBtn.addEventListener('click', () => {
   searchEl.focus();
 });
 
+function clearPromptTimer(): void {
+  if (promptTimer !== undefined) {
+    window.clearTimeout(promptTimer);
+    promptTimer = undefined;
+  }
+}
+
+function commitPromptFilter(): void {
+  clearPromptTimer();
+  promptId = parsePromptId(promptIdEl.value);
+  promptIdEl.value = promptId;
+  currentPage = 1;
+  updateUrl('push');
+  void loadEntries();
+}
+
+function schedulePromptFilter(): void {
+  promptId = parsePromptId(promptIdEl.value);
+  clearPromptTimer();
+  promptTimer = window.setTimeout(() => {
+    promptTimer = undefined;
+    currentPage = 1;
+    updateUrl('push');
+    void loadEntries();
+  }, 300);
+}
+
+promptIdEl.addEventListener('input', schedulePromptFilter);
+promptIdEl.addEventListener('search', schedulePromptFilter);
+promptIdEl.addEventListener('change', commitPromptFilter);
+clearPromptIdBtn.addEventListener('click', () => {
+  clearPromptTimer();
+  promptIdEl.value = '';
+  promptId = '';
+  currentPage = 1;
+  updateUrl('push');
+  void loadEntries();
+  promptIdEl.focus();
+});
+
 function appendFilterParams(params: URLSearchParams): void {
   for (const cat of includedCategories) params.append('include', cat);
   for (const cat of excludedCategories) params.append('exclude', cat);
   if (dateFrom) params.set('from', dateFrom);
   if (dateTo) params.set('to', dateTo);
   if (searchQuery) params.set('q', searchQuery);
+  if (promptId) params.set('prompt_id', promptId);
 }
 
 function buildLogQuery(): string {
@@ -1208,6 +1286,7 @@ window.addEventListener('popstate', () => {
     window.clearTimeout(searchTimer);
     searchTimer = undefined;
   }
+  clearPromptTimer();
   clearDateTimer();
   applyQueryState(readQueryStateFromUrl());
   void loadEntries();
