@@ -722,6 +722,9 @@ function createEntryCard(entry: LogEntry, nowMs: number): HTMLElement {
   const h2 = document.createElement('h2');
   h2.textContent = entry.title || '';
 
+  const bodyContainer = document.createElement('div');
+  bodyContainer.className = 'log-body-container clamped';
+
   const bodyDiv = document.createElement('div');
   bodyDiv.className = 'log-body';
   if (typeof entry.message_html === 'string') {
@@ -731,11 +734,69 @@ function createEntryCard(entry: LogEntry, nowMs: number): HTMLElement {
     fallbackP.textContent = entry.message || '';
     bodyDiv.appendChild(fallbackP);
   }
+  bodyContainer.appendChild(bodyDiv);
+
+  const fadeDiv = document.createElement('div');
+  fadeDiv.className = 'log-body-fade';
+  fadeDiv.setAttribute('aria-hidden', 'true');
+  bodyContainer.appendChild(fadeDiv);
+
+  const toggleBtn = document.createElement('button');
+  toggleBtn.type = 'button';
+  toggleBtn.className = 'log-body-toggle';
+  toggleBtn.hidden = true;
+  toggleBtn.setAttribute('aria-expanded', 'false');
+  toggleBtn.textContent = 'Show more';
+  toggleBtn.addEventListener('click', () => {
+    const expanded = toggleBtn.getAttribute('aria-expanded') === 'true';
+    toggleBtn.setAttribute('aria-expanded', String(!expanded));
+    syncBodyOverflow(bodyContainer, bodyDiv, toggleBtn);
+  });
 
   article.appendChild(meta);
   article.appendChild(h2);
-  article.appendChild(bodyDiv);
+  article.appendChild(bodyContainer);
+  article.appendChild(toggleBtn);
   return article;
+}
+
+function syncBodyOverflow(
+  container: HTMLElement,
+  body: HTMLElement,
+  toggleBtn: HTMLButtonElement,
+): void {
+  const expanded = toggleBtn.getAttribute('aria-expanded') === 'true';
+  const wasClamped = container.classList.contains('clamped');
+  container.classList.add('clamped');
+  const overflows = body.scrollHeight > container.clientHeight + 1;
+  if (!wasClamped && !overflows) {
+    container.classList.remove('clamped');
+  }
+  if (!overflows) {
+    container.classList.remove('clamped');
+    toggleBtn.hidden = true;
+    toggleBtn.setAttribute('aria-expanded', 'false');
+    toggleBtn.textContent = 'Show more';
+    return;
+  }
+  toggleBtn.hidden = false;
+  if (expanded) {
+    container.classList.remove('clamped');
+    toggleBtn.textContent = 'Show less';
+  } else {
+    container.classList.add('clamped');
+    toggleBtn.textContent = 'Show more';
+  }
+}
+
+function syncAllBodyOverflows(): void {
+  for (const container of listEl.querySelectorAll<HTMLElement>('.log-body-container')) {
+    const body = container.querySelector<HTMLElement>('.log-body');
+    const toggleBtn = container.parentElement?.querySelector<HTMLButtonElement>('.log-body-toggle');
+    if (body && toggleBtn) {
+      syncBodyOverflow(container, body, toggleBtn);
+    }
+  }
 }
 
 function renderEntries(entries: LogEntry[], pg: Pagination | undefined): void {
@@ -793,6 +854,7 @@ function renderEntries(entries: LogEntry[], pg: Pagination | undefined): void {
     }
     currentGroupEl.appendChild(createEntryCard(entry, nowMs));
   }
+  syncAllBodyOverflows();
   renderPagination(pg);
 }
 
@@ -1120,6 +1182,16 @@ async function checkForUpdates(): Promise<void> {
     isCheckingUpdates = false;
   }
 }
+
+let resizeRaf: number | undefined;
+window.addEventListener('resize', () => {
+  if (resizeRaf !== undefined) return;
+  resizeRaf = window.requestAnimationFrame(() => {
+    resizeRaf = undefined;
+    syncAllBodyOverflows();
+  });
+});
+listEl.addEventListener('load', () => syncAllBodyOverflows(), true);
 
 void loadEntries();
 window.setInterval(() => void checkForUpdates(), 3000);
