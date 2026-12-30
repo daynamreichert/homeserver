@@ -323,6 +323,9 @@ function syncControlDisabledState(): void {
   for (const select of paginationEl.querySelectorAll<HTMLSelectElement>('select')) {
     select.disabled = disabled;
   }
+  for (const input of paginationEl.querySelectorAll<HTMLInputElement>('input')) {
+    input.disabled = disabled;
+  }
 }
 
 function setLoadState(state: 'idle' | 'loading' | 'error'): void {
@@ -361,6 +364,44 @@ retryLoadBtn.addEventListener('click', () => {
   void loadEntries();
 });
 
+function goToPage(target: number, totalPages: number): void {
+  const clamped = Math.min(Math.max(1, target), totalPages);
+  if (clamped === (pagination.page || 1)) return;
+  currentPage = clamped;
+  updateUrl('push');
+  void loadEntries();
+}
+
+function visiblePageItems(current: number, totalPages: number): Array<number | 'ellipsis'> {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, i) => i + 1);
+  }
+  const pages = new Set<number>([1, totalPages, current - 1, current, current + 1]);
+  if (current <= 3) {
+    pages.add(2);
+    pages.add(3);
+    pages.add(4);
+  }
+  if (current >= totalPages - 3) {
+    pages.add(totalPages - 3);
+    pages.add(totalPages - 2);
+    pages.add(totalPages - 1);
+  }
+  const sorted = [...pages]
+    .filter((page) => page >= 1 && page <= totalPages)
+    .sort((a, b) => a - b);
+  const items: Array<number | 'ellipsis'> = [];
+  let previous: number | undefined;
+  for (const page of sorted) {
+    if (previous !== undefined && page - previous > 1) {
+      items.push('ellipsis');
+    }
+    items.push(page);
+    previous = page;
+  }
+  return items;
+}
+
 function renderPagination(pg: Pagination | undefined): void {
   paginationEl.replaceChildren();
   if (!pg || !pg.total) return;
@@ -375,17 +416,39 @@ function renderPagination(pg: Pagination | undefined): void {
   prevBtn.dataset.boundaryDisabled = String(current <= 1);
   prevBtn.addEventListener('click', () => {
     if (current > 1) {
-      currentPage = current - 1;
-      updateUrl('push');
-      void loadEntries();
+      goToPage(current - 1, totalPages);
     }
   });
   paginationEl.appendChild(prevBtn);
 
-  const info = document.createElement('span');
-  info.className = 'page-info';
-  info.textContent = `Page ${current} of ${totalPages}`;
-  paginationEl.appendChild(info);
+  const pageNumbers = document.createElement('div');
+  pageNumbers.className = 'page-numbers';
+  for (const item of visiblePageItems(current, totalPages)) {
+    if (item === 'ellipsis') {
+      const ellipsis = document.createElement('span');
+      ellipsis.className = 'page-ellipsis';
+      ellipsis.setAttribute('aria-hidden', 'true');
+      ellipsis.textContent = '\u2026';
+      pageNumbers.appendChild(ellipsis);
+      continue;
+    }
+    const pageBtn = document.createElement('button');
+    pageBtn.type = 'button';
+    pageBtn.className = 'page-btn page-number';
+    pageBtn.textContent = String(item);
+    if (item === current) {
+      pageBtn.classList.add('current');
+      pageBtn.setAttribute('aria-current', 'page');
+      pageBtn.disabled = true;
+      pageBtn.dataset.boundaryDisabled = 'true';
+    } else {
+      pageBtn.setAttribute('aria-label', `Go to page ${item}`);
+      pageBtn.disabled = isLoading;
+      pageBtn.addEventListener('click', () => goToPage(item, totalPages));
+    }
+    pageNumbers.appendChild(pageBtn);
+  }
+  paginationEl.appendChild(pageNumbers);
 
   const nextBtn = document.createElement('button');
   nextBtn.type = 'button';
@@ -395,12 +458,57 @@ function renderPagination(pg: Pagination | undefined): void {
   nextBtn.dataset.boundaryDisabled = String(current >= totalPages);
   nextBtn.addEventListener('click', () => {
     if (current < totalPages) {
-      currentPage = current + 1;
-      updateUrl('push');
-      void loadEntries();
+      goToPage(current + 1, totalPages);
     }
   });
   paginationEl.appendChild(nextBtn);
+
+  const info = document.createElement('span');
+  info.className = 'page-info';
+  info.textContent = `Page ${current} of ${totalPages}`;
+  paginationEl.appendChild(info);
+
+  const jumpForm = document.createElement('form');
+  jumpForm.className = 'page-jump';
+  const jumpLabel = document.createElement('label');
+  jumpLabel.className = 'page-jump-label';
+  jumpLabel.textContent = 'Go to page ';
+  const jumpInput = document.createElement('input');
+  jumpInput.type = 'number';
+  jumpInput.className = 'page-jump-input';
+  jumpInput.min = '1';
+  jumpInput.max = String(totalPages);
+  jumpInput.step = '1';
+  jumpInput.value = String(current);
+  jumpInput.setAttribute('aria-label', `Go to page between 1 and ${totalPages}`);
+  jumpInput.disabled = isLoading;
+  jumpLabel.appendChild(jumpInput);
+  const jumpBtn = document.createElement('button');
+  jumpBtn.type = 'submit';
+  jumpBtn.className = 'page-btn page-jump-btn';
+  jumpBtn.textContent = 'Go';
+  jumpBtn.disabled = isLoading;
+  jumpForm.appendChild(jumpLabel);
+  jumpForm.appendChild(jumpBtn);
+  jumpForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const raw = jumpInput.value.trim();
+    if (!/^\d+$/.test(raw)) {
+      jumpInput.value = String(current);
+      return;
+    }
+    const target = parseInt(raw, 10);
+    if (target < 1 || target > totalPages) {
+      jumpInput.value = String(current);
+      return;
+    }
+    if (target !== current) {
+      goToPage(target, totalPages);
+    } else {
+      jumpInput.value = String(current);
+    }
+  });
+  paginationEl.appendChild(jumpForm);
 
   const sizeLabel = document.createElement('label');
   sizeLabel.className = 'page-size';
