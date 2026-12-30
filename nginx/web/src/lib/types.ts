@@ -28,6 +28,7 @@ export interface LogQueryState {
   excludedCategories: string[];
   dateFrom: string;
   dateTo: string;
+  searchQuery: string;
   currentPage: number;
   pageSize: number;
 }

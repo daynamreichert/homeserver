@@ -1,5 +1,5 @@
 import '../styles/log.css';
-import type { ApiError, LogEntry, LogsPayload, Pagination } from '../lib/types';
+import type { ApiError, LogEntry, LogsPayload, LogQueryState, Pagination } from '../lib/types';
 
 const apiBase = `${window.location.protocol}//${window.location.hostname}:8085`;
 
@@ -27,16 +27,23 @@ const loadSpinnerEl = byId<HTMLElement>('load-spinner');
 const loadMessageEl = byId<HTMLElement>('load-message');
 const retryLoadBtn = byId<HTMLButtonElement>('retry-load');
 
+const pageSizeOptions = [10, 25, 50, 100];
+const defaultPageSize = 10;
+
 let allEntries: LogEntry[] = [];
 let allCategories: string[] = [];
-let includedCategories: string[] = [];
-let excludedCategories: string[] = [];
-let dateFrom = '';
-let dateTo = '';
-let searchQuery = '';
+const initialQueryState = readQueryStateFromUrl();
+let includedCategories: string[] = [...initialQueryState.includedCategories];
+let excludedCategories: string[] = [...initialQueryState.excludedCategories];
+let dateFrom = initialQueryState.dateFrom;
+let dateTo = initialQueryState.dateTo;
+let searchQuery = initialQueryState.searchQuery;
 let searchTimer: number | undefined;
-let currentPage = 1;
-let pageSize = 10;
+let currentPage = initialQueryState.currentPage;
+let pageSize = initialQueryState.pageSize;
+dateFromEl.value = dateFrom;
+dateToEl.value = dateTo;
+searchEl.value = searchQuery;
 let pagination: Pagination = { page: 1, page_size: 10, total: 0, total_pages: 0, total_all: 0 };
 let currentVersion = '';
 let isCheckingUpdates = false;
@@ -57,6 +64,104 @@ function removeCategory(list: string[], cat: string): void {
   if (idx !== -1) list.splice(idx, 1);
 }
 
+function uniqueCategories(values: string[]): string[] {
+  const result: string[] = [];
+  for (const raw of values) {
+    const cat = raw.trim();
+    if (cat && categoryIndex(result, cat) === -1) {
+      result.push(cat);
+    }
+  }
+  return result;
+}
+
+function parseDateParam(value: string | null): string {
+  if (!value) return '';
+  const trimmed = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return '';
+  const parsed = new Date(`${trimmed}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime())) return '';
+  if (parsed.toISOString().slice(0, 10) !== trimmed) return '';
+  return trimmed;
+}
+
+function parsePositiveInt(value: string | null, fallback: number): number {
+  if (!value || !/^\d+$/.test(value.trim())) return fallback;
+  const parsed = parseInt(value.trim(), 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function readQueryStateFromUrl(): LogQueryState {
+  const params = new URLSearchParams(window.location.search);
+  const included = uniqueCategories(params.getAll('include'));
+  const excluded = uniqueCategories(params.getAll('exclude')).filter(
+    (cat) => categoryIndex(included, cat) === -1,
+  );
+  const rawPageSize = params.get('page_size');
+  const parsedPageSize = parsePositiveInt(rawPageSize, defaultPageSize);
+  return {
+    includedCategories: included,
+    excludedCategories: excluded,
+    dateFrom: parseDateParam(params.get('from')),
+    dateTo: parseDateParam(params.get('to')),
+    searchQuery: (params.get('q') || '').trim(),
+    currentPage: parsePositiveInt(params.get('page'), 1),
+    pageSize: pageSizeOptions.includes(parsedPageSize) ? parsedPageSize : defaultPageSize,
+  };
+}
+
+function getQueryState(): LogQueryState {
+  return {
+    includedCategories: [...includedCategories],
+    excludedCategories: [...excludedCategories],
+    dateFrom,
+    dateTo,
+    searchQuery,
+    currentPage,
+    pageSize,
+  };
+}
+
+function serializeQueryState(state: LogQueryState): string {
+  const params = new URLSearchParams();
+  for (const cat of state.includedCategories) params.append('include', cat);
+  for (const cat of state.excludedCategories) params.append('exclude', cat);
+  if (state.dateFrom) params.set('from', state.dateFrom);
+  if (state.dateTo) params.set('to', state.dateTo);
+  if (state.searchQuery) params.set('q', state.searchQuery);
+  params.set('page', String(state.currentPage));
+  params.set('page_size', String(state.pageSize));
+  return params.toString();
+}
+
+function updateUrl(mode: 'push' | 'replace'): void {
+  const query = serializeQueryState(getQueryState());
+  const next = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`;
+  const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  if (next === current) return;
+  if (mode === 'push') {
+    window.history.pushState(null, '', next);
+  } else {
+    window.history.replaceState(null, '', next);
+  }
+}
+
+function applyQueryState(state: LogQueryState): void {
+  includedCategories = [...state.includedCategories];
+  excludedCategories = [...state.excludedCategories];
+  dateFrom = state.dateFrom;
+  dateTo = state.dateTo;
+  searchQuery = state.searchQuery;
+  currentPage = state.currentPage;
+  pageSize = state.pageSize;
+  dateFromEl.value = dateFrom;
+  dateToEl.value = dateTo;
+  searchEl.value = searchQuery;
+  if (allCategories.length > 0) {
+    renderFilters(allCategories);
+  }
+}
+
 function hasCategoryFilter(): boolean {
   return includedCategories.length > 0 || excludedCategories.length > 0;
 }
@@ -73,6 +178,7 @@ function renderFilters(categories: string[]): void {
     includedCategories = [];
     excludedCategories = [];
     currentPage = 1;
+    updateUrl('push');
     renderFilters(allCategories);
     void loadEntries();
   });
@@ -107,6 +213,7 @@ function renderFilters(categories: string[]): void {
         includedCategories.push(cat);
       }
       currentPage = 1;
+      updateUrl('push');
       renderFilters(allCategories);
       void loadEntries();
     });
@@ -222,6 +329,7 @@ function renderPagination(pg: Pagination | undefined): void {
   prevBtn.addEventListener('click', () => {
     if (current > 1) {
       currentPage = current - 1;
+      updateUrl('push');
       void loadEntries();
     }
   });
@@ -241,6 +349,7 @@ function renderPagination(pg: Pagination | undefined): void {
   nextBtn.addEventListener('click', () => {
     if (current < totalPages) {
       currentPage = current + 1;
+      updateUrl('push');
       void loadEntries();
     }
   });
@@ -250,7 +359,7 @@ function renderPagination(pg: Pagination | undefined): void {
   sizeLabel.className = 'page-size';
   sizeLabel.textContent = 'Per page ';
   const sizeSelect = document.createElement('select');
-  for (const size of [10, 25, 50, 100]) {
+  for (const size of pageSizeOptions) {
     const opt = document.createElement('option');
     opt.value = String(size);
     opt.textContent = String(size);
@@ -261,6 +370,7 @@ function renderPagination(pg: Pagination | undefined): void {
   sizeSelect.addEventListener('change', () => {
     pageSize = parseInt(sizeSelect.value, 10) || 10;
     currentPage = 1;
+    updateUrl('push');
     void loadEntries();
   });
   sizeLabel.appendChild(sizeSelect);
@@ -380,6 +490,7 @@ function onDateFilterChange(): void {
   dateFrom = dateFromEl.value || '';
   dateTo = dateToEl.value || '';
   currentPage = 1;
+  updateUrl('push');
   void loadEntries();
 }
 
@@ -399,6 +510,7 @@ function scheduleSearch(): void {
   searchTimer = window.setTimeout(() => {
     searchTimer = undefined;
     currentPage = 1;
+    updateUrl('push');
     void loadEntries();
   }, 300);
 }
@@ -413,6 +525,7 @@ clearSearchBtn.addEventListener('click', () => {
   searchEl.value = '';
   searchQuery = '';
   currentPage = 1;
+  updateUrl('push');
   void loadEntries();
   searchEl.focus();
 });
@@ -517,6 +630,7 @@ async function loadEntries(): Promise<void> {
     const data = (await res.json()) as LogsPayload;
     if (seq !== loadSeq) return;
     syncState(data);
+    updateUrl('replace');
     setLoadState('idle');
   } catch {
     if (seq !== loadSeq) return;
@@ -619,3 +733,11 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 window.addEventListener('focus', () => void checkForUpdates());
+window.addEventListener('popstate', () => {
+  if (searchTimer !== undefined) {
+    window.clearTimeout(searchTimer);
+    searchTimer = undefined;
+  }
+  applyQueryState(readQueryStateFromUrl());
+  void loadEntries();
+});
